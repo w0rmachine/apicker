@@ -8,14 +8,12 @@
 //! Everything here is pure (no filesystem discovery, no globals) so it can be
 //! unit tested in isolation.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 /// A single parsed `[Desktop Entry]` group.
 ///
 /// Only the keys relevant to visibility, launching and de-duplication are kept.
-/// Keys are stored verbatim (after unescaping) in `values` as well so callers
-/// can look up less common keys (e.g. `Name[de]` fallbacks) if they want.
+
 #[derive(Debug, Clone, Default)]
 pub struct DesktopEntry {
     /// Raw `Type=` value, if present.
@@ -41,9 +39,6 @@ pub struct DesktopEntry {
     /// `Exec=` value with string escapes undone (quoting and field codes are
     /// left to [`exec_to_argv`]).
     pub exec: Option<String>,
-    /// Every `Key=Value` pair seen in `[Desktop Entry]` (last wins), used for
-    /// localized lookups and diagnostics.
-    pub values: HashMap<String, String>,
 }
 
 impl DesktopEntry {
@@ -260,8 +255,6 @@ pub fn parse_desktop_entry(content: &str) -> DesktopEntry {
         };
         let key = key.trim();
         let value = value.trim();
-
-        entry.values.insert(key.to_string(), value.to_string());
 
         match key {
             "Type" => entry.type_ = Some(value.to_string()),
