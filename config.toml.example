@@ -17,7 +17,8 @@ use_default_ignores = true
 # Default: false
 include_hidden = false
 
-# Additional directories to ignore when scanning for files.
+# Additional directories to ignore when scanning for files: a name ignores
+# every directory called that, an absolute path ignores just that one.
 ignore_dirs = ["node_modules", "target"]
 
 # Escape hatch for desktop launchers that are mislabeled upstream.

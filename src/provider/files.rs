@@ -212,7 +212,7 @@ fn scan_entries(root_dir: &Path, ignore_dirs: &[String], include_hidden: bool) -
             e.file_type().is_file()
                 || !ignore_dirs
                     .iter()
-                    .any(|ignore| ignore == file_name.as_ref())
+                    .any(|ignore| is_ignored_by(ignore, &file_name, e.path()))
         })
         .filter_map(|entry| entry.ok())
         .map(|entry| CacheEntry {
@@ -220,6 +220,15 @@ fn scan_entries(root_dir: &Path, ignore_dirs: &[String], include_hidden: bool) -
             is_dir: entry.file_type().is_dir(),
         })
         .collect()
+}
+
+/// An ignore entry is a directory name, or an absolute path for one place.
+fn is_ignored_by(ignore: &str, file_name: &str, path: &Path) -> bool {
+    if ignore.starts_with('/') {
+        path == Path::new(ignore)
+    } else {
+        ignore == file_name
+    }
 }
 
 fn default_cache_root() -> PathBuf {
@@ -507,6 +516,21 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn absolute_ignores_match_one_directory() {
+        let dir = fixture_dir();
+        fs::create_dir_all(dir.join("dev")).expect("create dir");
+        fs::create_dir_all(dir.join("home/dev")).expect("create dir");
+
+        let ignore = dir.join("dev").to_string_lossy().into_owned();
+        let paths: Vec<String> = scan_entries(&dir, &[ignore], false)
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+        assert_eq!(paths.len(), 3, "{paths:?}");
+        assert!(paths.iter().any(|path| path.ends_with("home/dev")));
     }
 
     #[test]

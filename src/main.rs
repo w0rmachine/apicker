@@ -426,11 +426,12 @@ const DEFAULT_IGNORES: &[&str] = &[
     "build",
     "dist",
     ".cache",
-    "proc",
-    "sys",
-    "dev",
-    "run",
-    "tmp",
+    // Absolute, so that `~/dev` or a project's `tmp` is still indexed.
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run",
+    "/tmp",
 ];
 
 /// Merge configured ignore dirs with the built-in list, keeping order and

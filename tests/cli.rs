@@ -682,3 +682,11 @@ fn desktop_entries_start_in_their_working_directory() {
         expected.to_str().unwrap()
     );
 }
+
+#[test]
+fn default_ignores_do_not_hide_a_dev_directory() {
+    let env = TestEnv::new("home-dev");
+    env.write(env.home.join("dev/project.rs"), b"");
+    let json = env.search(&["--source", "files", "--query", "project"]);
+    assert_eq!(json.as_array().unwrap().len(), 1, "{json}");
+}
