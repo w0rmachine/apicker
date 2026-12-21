@@ -39,7 +39,7 @@ PopupWindow {
     IpcHandler {
         target: "apicker"
         
-        function toggle() {
+        function toggle(): void {
             pickerPopup.visible = !pickerPopup.visible;
             if (pickerPopup.visible) {
                 searchInput.text = "";
@@ -49,7 +49,7 @@ PopupWindow {
             }
         }
         
-        function show() {
+        function show(): void {
             pickerPopup.visible = true;
             searchInput.text = "";
             pickerPopup.currentSource = "";
@@ -58,7 +58,7 @@ PopupWindow {
         }
 
         // Jump straight into a source (e.g. "desktop" or "files").
-        function open(source) {
+        function open(source: string): void {
             pickerPopup.visible = true;
             searchInput.text = "";
             pickerPopup.currentSource = source;
@@ -66,7 +66,7 @@ PopupWindow {
             pickerPopup.scheduleSearch();
         }
         
-        function hide() {
+        function hide(): void {
             pickerPopup.visible = false;
         }
     }
