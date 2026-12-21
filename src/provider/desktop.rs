@@ -160,6 +160,14 @@ pub fn application_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Whether `path` is a launcher from one of the indexed application
+/// directories, as opposed to a `.desktop` file that merely turned up in a
+/// file search.
+pub fn is_indexed_launcher(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some("desktop")
+        && application_dirs().iter().any(|dir| path.starts_with(dir))
+}
+
 fn push_unique(dirs: &mut Vec<PathBuf>, candidate: PathBuf) {
     if !dirs.iter().any(|existing| existing == &candidate) {
         dirs.push(candidate);

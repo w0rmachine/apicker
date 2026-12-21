@@ -546,10 +546,17 @@ fn main() {
         Commands::Execute { source, item } => {
             // "files" is a valid search source, so a frontend that passes the
             // source back must get the default open action.
-            let source = source.filter(|name| name != "files");
-            // Desktop entries are scored against their resolved argv (see
-            // `desktop::build_item`), so the MRU write must use the same key
-            // instead of the desktop-file path.
+            let source = match source {
+                Some(name) if name == "files" => None,
+                // The combined search view has no source to pass back, so
+                // recognize launchers by where they live.
+                None if desktop::is_indexed_launcher(Path::new(&item)) => {
+                    Some("desktop".to_string())
+                }
+                other => other,
+            }; // Desktop entries are scored against their resolved argv (see
+               // `desktop::build_item`), so the MRU write must use the same key
+               // instead of the desktop-file path.
             let mru_key = match source.as_deref() {
                 Some("desktop") => desktop::desktop_mru_key(Path::new(&item)),
                 _ => None,

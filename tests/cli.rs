@@ -516,3 +516,31 @@ fn execute_with_the_files_source_opens_the_item() {
     assert_success(&out);
     assert_eq!(wait_for(&marker), "/tmp/a file");
 }
+
+#[test]
+fn desktop_items_launch_without_a_source() {
+    let env = TestEnv::new("desktop-no-source");
+    let opened = fake_xdg_open(&env);
+    let marker = env.root.join("launched");
+    let app = env.executable("app", &format!("#!/bin/sh\nmkdir '{}'\n", marker.display()));
+    env.desktop(
+        &env.data_home,
+        "app.desktop",
+        &format!(
+            "[Desktop Entry]\nType=Application\nName=App\nExec={}\n",
+            app.display()
+        ),
+    );
+
+    // The combined view returns the launcher without a `target_source`.
+    let json = env.search(&["--query", "App"]);
+    let path = json[0]["path"].as_str().unwrap();
+    assert_success(&env.run(&["execute", "--item", path]));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.exists() && Instant::now() < deadline {
+        sleep(Duration::from_millis(20));
+    }
+    assert!(marker.exists(), "launcher was not started");
+    assert!(!opened.exists(), "launcher was passed to xdg-open");
+}
