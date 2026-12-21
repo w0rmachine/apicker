@@ -231,18 +231,26 @@ fn run_source_script(script: &str, timeout: Duration) -> std::io::Result<Vec<Str
         let _ = sender.send(result);
     });
 
+    // Wait for end of output first: it wakes up at once, where polling for the
+    // exit status would add its interval to every search.
+    let Ok(stdout_bytes) = receiver.recv_timeout(timeout) else {
+        kill_process_group(&mut child);
+        return Err(timed_out(timeout));
+    };
+    let stdout_bytes = stdout_bytes?;
+
+    // The exit normally follows immediately, so start with a short interval.
+    let mut interval = Duration::from_micros(100);
     let status = loop {
         match child.try_wait()? {
             Some(status) => break status,
             None if start.elapsed() >= timeout => {
                 kill_process_group(&mut child);
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("Script timed out after {:?}", timeout),
-                ));
+                return Err(timed_out(timeout));
             }
-            None => std::thread::sleep(Duration::from_millis(20)),
+            None => std::thread::sleep(interval),
         }
+        interval = (interval * 2).min(Duration::from_millis(20));
     };
 
     if !status.success() {
@@ -252,16 +260,6 @@ fn run_source_script(script: &str, timeout: Duration) -> std::io::Result<Vec<Str
         )));
     }
 
-    // Bounded receive rather than `join()`: if `sh` backgrounded a child that
-    // still holds the write end of the pipe, joining would hang forever.
-    let remaining = timeout.saturating_sub(start.elapsed());
-    let stdout_bytes = receiver.recv_timeout(remaining).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("Script held stdout open past {:?}", timeout),
-        )
-    })??;
-
     let stdout_str = String::from_utf8_lossy(&stdout_bytes);
     let items = stdout_str
         .lines()
@@ -270,6 +268,13 @@ fn run_source_script(script: &str, timeout: Duration) -> std::io::Result<Vec<Str
         .collect();
 
     Ok(items)
+}
+
+fn timed_out(timeout: Duration) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("Script timed out after {timeout:?}"),
+    )
 }
 
 /// Kill a child that was spawned with `process_group(0)`, and its descendants.
