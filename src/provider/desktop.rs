@@ -6,6 +6,7 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -98,7 +99,7 @@ impl DesktopProvider<'_> {
                     continue;
                 }
 
-                let Some(entry) = load_entry(&path) else {
+                let Ok(entry) = load_entry(&path) else {
                     continue;
                 };
 
@@ -237,9 +238,13 @@ fn is_excluded(excluded: &HashSet<String>, id: &str, path: &Path) -> bool {
     excluded.contains(stem)
 }
 
-fn load_entry(path: &Path) -> Option<DesktopEntry> {
-    let content = fs::read_to_string(path).ok()?;
-    Some(desktop_spec::parse_desktop_entry(&content))
+/// Read and parse a `.desktop` file, tolerating stray non-UTF-8 bytes: one in
+/// a comment or a translation must not hide the whole application.
+pub fn load_entry(path: &Path) -> io::Result<DesktopEntry> {
+    let content = fs::read(path)?;
+    Ok(desktop_spec::parse_desktop_entry(&String::from_utf8_lossy(
+        &content,
+    )))
 }
 
 /// Stable MRU key for a desktop launcher: its resolved argv.
@@ -251,8 +256,7 @@ fn load_entry(path: &Path) -> Option<DesktopEntry> {
 ///
 /// ponytail: reads the file on every desktop launch; fine at CLI cadence.
 pub fn desktop_mru_key(path: &Path) -> Option<String> {
-    let content = fs::read_to_string(path).ok()?;
-    let entry = desktop_spec::parse_desktop_entry(&content);
+    let entry = load_entry(path).ok()?;
     let argv = desktop_spec::exec_to_argv(entry.exec.as_deref()?, &entry, Some(path))?;
     Some(argv.join(" "))
 }
@@ -395,6 +399,17 @@ mod tests {
         write_desktop(&low, "kde-kate.desktop", &entry("SystemKate"));
 
         assert_eq!(names(&index(&[high, low], &[], &[])), vec!["Kate"]);
+    }
+
+    #[test]
+    fn indexer_tolerates_invalid_utf8() {
+        let dir = fixture_dir();
+        fs::write(
+            dir.join("latin1.desktop"),
+            b"[Desktop Entry]\n# caf\xe9\nType=Application\nName=Cafe\nExec=true\n",
+        )
+        .expect("write desktop file");
+        assert_eq!(names(&index(&[dir], &[], &[])), vec!["Cafe"]);
     }
 
     #[test]

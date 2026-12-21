@@ -351,10 +351,8 @@ fn action_script(template: &str) -> String {
 fn launch_desktop_entry(desktop_path: &str) -> Result<(), String> {
     // ponytail: re-reads the entry at launch time; cache if launch latency ever matters.
     let path = Path::new(desktop_path);
-    let content = fs::read_to_string(path)
+    let entry = desktop::load_entry(path)
         .map_err(|e| format!("Failed to read desktop entry '{desktop_path}': {e}"))?;
-
-    let entry = desktop_spec::parse_desktop_entry(&content);
     let argv = desktop_spec::exec_to_argv(
         entry.exec.as_deref().unwrap_or_default(),
         &entry,
