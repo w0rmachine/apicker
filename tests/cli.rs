@@ -168,8 +168,10 @@ fn assert_success(out: &Output) {
 fn wait_for(path: &Path) -> String {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if let Ok(content) = fs::read_to_string(path) {
-            return content;
+        // The shell creates the file before it writes to it.
+        match fs::read_to_string(path) {
+            Ok(content) if !content.is_empty() => return content,
+            _ => {}
         }
         sleep(Duration::from_millis(20));
     }
