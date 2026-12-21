@@ -437,6 +437,7 @@ fn main() {
         } => {
             let matcher = SkimMatcherV2::default().ignore_case();
             let mut results: Vec<PickerItem> = Vec::new();
+            let mut keep_source_order = false;
             let mru = MruCache::load();
             let file_options_requested = root.is_some() || glob.is_some() || no_cache;
             let include_hidden = hidden || config.include_hidden;
@@ -463,6 +464,7 @@ fn main() {
                 } else if let Some(src_config) =
                     config.sources.iter().find(|s| s.name == source_name)
                 {
+                    keep_source_order = true;
                     match run_source_script(&src_config.script, SOURCE_SCRIPT_TIMEOUT) {
                         Ok(items) => {
                             for item in items {
@@ -545,19 +547,25 @@ fn main() {
                 }
             }
 
-            let by_rank = |a: &PickerItem, b: &PickerItem| {
-                b.score
-                    .cmp(&a.score)
-                    .then_with(|| a.path.len().cmp(&b.path.len()))
-            };
-
-            // Partition down to the top `limit` before sorting: a home-dir
-            // scan can yield hundreds of thousands of items per keystroke.
-            if results.len() > limit {
-                results.select_nth_unstable_by(limit, by_rank);
+            if keep_source_order {
+                // Stable, so equal scores stay in the order the script printed.
+                results.sort_by_key(|item| std::cmp::Reverse(item.score));
                 results.truncate(limit);
+            } else {
+                let by_rank = |a: &PickerItem, b: &PickerItem| {
+                    b.score
+                        .cmp(&a.score)
+                        .then_with(|| a.path.len().cmp(&b.path.len()))
+                };
+
+                // Partition down to the top `limit` before sorting: a home-dir
+                // scan can yield hundreds of thousands of items per keystroke.
+                if results.len() > limit {
+                    results.select_nth_unstable_by(limit, by_rank);
+                    results.truncate(limit);
+                }
+                results.sort_by(by_rank);
             }
-            results.sort_by(by_rank);
 
             match serde_json::to_string(&results) {
                 Ok(json) => println!("{}", json),

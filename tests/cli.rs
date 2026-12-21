@@ -565,3 +565,22 @@ fn failed_execute_exits_nonzero_and_is_not_counted_as_a_use() {
     }
     assert!(!env.mru_file().exists());
 }
+
+#[test]
+fn custom_source_keeps_the_script_order() {
+    let env = TestEnv::new("script-order");
+    env.config(&source_config(
+        "clipboard",
+        "printf '3 the newest entry\\n2 middle\\n1 old one\\n'",
+        "true",
+    ));
+
+    let json = env.search(&["--source", "clipboard", "--limit", "2"]);
+    let texts: Vec<&str> = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["3 the newest entry", "2 middle"]);
+}
