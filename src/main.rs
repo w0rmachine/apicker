@@ -556,6 +556,7 @@ fn main() {
                     b.score
                         .cmp(&a.score)
                         .then_with(|| a.path.len().cmp(&b.path.len()))
+                        .then_with(|| a.path.cmp(&b.path))
                 };
 
                 // Partition down to the top `limit` before sorting: a home-dir

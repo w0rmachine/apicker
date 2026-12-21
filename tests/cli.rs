@@ -584,3 +584,30 @@ fn custom_source_keeps_the_script_order() {
         .collect();
     assert_eq!(texts, ["3 the newest entry", "2 middle"]);
 }
+
+#[test]
+fn equally_ranked_results_are_ordered_by_path() {
+    let env = TestEnv::new("stable-order");
+    let scan = env.root.join("scan");
+    for i in (10..99).rev() {
+        env.write(scan.join(format!("note{i}")), b"");
+    }
+
+    let json = env.search(&[
+        "--source",
+        "files",
+        "--root",
+        scan.to_str().unwrap(),
+        "--query",
+        "note",
+        "--limit",
+        "3",
+    ]);
+    let texts: Vec<&str> = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["note10", "note11", "note12"]);
+}
