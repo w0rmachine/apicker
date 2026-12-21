@@ -1,4 +1,4 @@
-use crate::core::PickerItem;
+use crate::core::{keep_best, rank, PickerItem};
 use crate::mru::MruCache;
 use crate::provider::Provider;
 use fuzzy_matcher::skim::SkimMatcherV2;
@@ -37,6 +37,8 @@ pub struct FilesProvider<'a> {
     /// home-directory scan would otherwise be dominated by `~/.cache`,
     /// `~/.local`, `~/.nix-profile`, ...
     pub include_hidden: bool,
+    /// Return at most this many results: the best ones, in no special order.
+    pub limit: usize,
 }
 
 /// What an index covers. Each distinct scope is cached in its own files, so a
@@ -58,10 +60,48 @@ impl Scope<'_> {
     }
 }
 
-#[derive(Clone)]
 struct CacheEntry {
     path: String,
     is_dir: bool,
+}
+
+/// The files to search, in the form they were obtained in.
+enum Index {
+    /// The contents of a cache file, see [`store_cache`]. Kept in one piece:
+    /// allocating every path took longer than searching them.
+    Cached(String),
+    Scanned(Vec<CacheEntry>),
+}
+
+impl Index {
+    fn filter_map<'a, T: Send>(
+        &'a self,
+        f: impl Fn(&'a str, bool) -> Option<T> + Sync + Send,
+    ) -> Vec<T> {
+        match self {
+            Self::Cached(records) => records
+                .par_split_terminator('\0')
+                .filter_map(|record| {
+                    let (flag, path) = record.split_at_checked(1)?;
+                    f(path, flag == "D")
+                })
+                .collect(),
+            Self::Scanned(entries) => entries
+                .par_iter()
+                .filter_map(|entry| f(&entry.path, entry.is_dir))
+                .collect(),
+        }
+    }
+}
+
+/// A matching file. Only the ones that make it under the limit are turned into
+/// a [`PickerItem`].
+struct Hit<'a> {
+    path: &'a str,
+    is_dir: bool,
+    score: i64,
+    /// Whether to show the file name instead of the whole path.
+    show_name: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -82,76 +122,87 @@ impl<'a> Provider for FilesProvider<'a> {
             ignore_dirs: self.ignore_dirs,
             include_hidden: self.include_hidden,
         };
-        let entries = if self.use_cache {
+        let index = if self.use_cache {
             load_cache(&scope, self.cache_ttl_seconds, self.no_default_ignores)
         } else {
-            scan_entries(&scope)
+            scan_entries(&scope).map(Index::Scanned)
         };
-
-        match entries {
-            Ok(entries) => {
-                let is_empty_query = query.is_empty();
-
-                entries
-                    .into_par_iter()
-                    .filter_map(|entry| {
-                        // Also rules out the file name, which is part of the path.
-                        if !may_match(&entry.path, query) {
-                            return None;
-                        }
-
-                        let path = Path::new(&entry.path);
-                        if !matches_glob_filter(path, self.glob) {
-                            return None;
-                        }
-
-                        let file_name = entry
-                            .path
-                            .rsplit_once('/')
-                            .map(|(_, f)| f)
-                            .unwrap_or(&entry.path);
-
-                        let count = mru.get(&entry.path);
-                        let boost = (count as i64) * MRU_BOOST_FACTOR;
-
-                        let (score, match_target) = if is_empty_query {
-                            // An empty query is a "recent files" view. With no
-                            // glob there is no filter to apply, so an entry with
-                            // no MRU history is noise: it would just be an
-                            // arbitrary slice of the whole index.
-                            if boost == 0 && self.glob.is_none() {
-                                return None;
-                            }
-                            (boost, file_name.to_string())
-                        } else if let Some(s) = may_match(file_name, query)
-                            .then(|| matcher.fuzzy_match(file_name, query))
-                            .flatten()
-                        {
-                            (s + boost, file_name.to_string())
-                        } else {
-                            let s = matcher.fuzzy_match(&entry.path, query)?;
-                            (s - 10 + boost, entry.path.clone())
-                        };
-
-                        let icon = determine_icon(path, entry.is_dir);
-                        Some(PickerItem {
-                            text: match_target,
-                            path: entry.path,
-                            icon,
-                            is_dir: entry.is_dir,
-                            is_submenu: false,
-                            target_source: None,
-                            score,
-                        })
-                    })
-                    .collect()
-            }
+        let index = match index {
+            Ok(index) => index,
             Err(e) => {
                 eprintln!("Failed to list files: {}", e);
-                Vec::new()
+                return Vec::new();
             }
-        }
+        };
+
+        let mut hits =
+            index.filter_map(|path, is_dir| self.score(path, is_dir, query, mru, matcher));
+        keep_best(&mut hits, self.limit, |a, b| {
+            rank((a.score, a.path), (b.score, b.path))
+        });
+        hits.into_iter()
+            .map(|hit| PickerItem {
+                text: if hit.show_name {
+                    file_name(hit.path).to_string()
+                } else {
+                    hit.path.to_string()
+                },
+                path: hit.path.to_string(),
+                icon: determine_icon(Path::new(hit.path), hit.is_dir),
+                is_dir: hit.is_dir,
+                is_submenu: false,
+                target_source: None,
+                score: hit.score,
+            })
+            .collect()
     }
+}
+
+impl FilesProvider<'_> {
+    fn score<'p>(
+        &self,
+        path: &'p str,
+        is_dir: bool,
+        query: &str,
+        mru: &MruCache,
+        matcher: &SkimMatcherV2,
+    ) -> Option<Hit<'p>> {
+        // Also rules out the file name, which is part of the path.
+        if !may_match(path, query) || !matches_glob_filter(Path::new(path), self.glob) {
+            return None;
+        }
+
+        let boost = || (mru.get(path) as i64) * MRU_BOOST_FACTOR;
+        let name = file_name(path);
+        let (score, show_name) = if query.is_empty() {
+            let boost = boost();
+            // An empty query is a "recent files" view. With no glob there is no
+            // filter to apply, so an entry with no MRU history is noise: it
+            // would just be an arbitrary slice of the whole index.
+            if boost == 0 && self.glob.is_none() {
+                return None;
+            }
+            (boost, true)
+        } else if let Some(s) = may_match(name, query)
+            .then(|| matcher.fuzzy_match(name, query))
+            .flatten()
+        {
+            (s + boost(), true)
+        } else {
+            (matcher.fuzzy_match(path, query)? - 10 + boost(), false)
+        };
+
+        Some(Hit {
+            path,
+            is_dir,
+            score,
+            show_name,
+        })
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
 fn get_cache_dir() -> PathBuf {
@@ -228,6 +279,8 @@ fn store_cache(entries: &[CacheEntry], scope: &Scope, metadata: &CacheMetadata) 
     fs::create_dir_all(&cache_dir)?;
     remove_abandoned_files(&cache_dir);
 
+    // Each record is a type flag and a path, ended by NUL, the one byte that
+    // cannot occur in a path.
     replace_file(&scope.cache_file("txt"), |file| {
         for entry in entries {
             let type_flag = if entry.is_dir { 'D' } else { 'F' };
@@ -278,13 +331,13 @@ fn load_cache(
     scope: &Scope,
     cache_ttl_seconds: Option<u64>,
     no_default_ignores: bool,
-) -> io::Result<Vec<CacheEntry>> {
+) -> io::Result<Index> {
     fs::metadata(scope.root)?;
 
     let state = cache_state(scope, cache_ttl_seconds);
     if state != CacheState::Missing {
-        match load_cache_from_file(&scope.cache_file("txt")) {
-            Ok(entries) => {
+        match fs::read_to_string(scope.cache_file("txt")) {
+            Ok(records) => {
                 // If the lock is taken, a refresh is already running.
                 let idle = || open_scope_lock(scope).is_ok_and(|lock| lock.try_lock().is_ok());
                 if state == CacheState::Stale && idle() {
@@ -292,7 +345,7 @@ fn load_cache(
                         eprintln!("Failed to refresh the file cache: {err}");
                     }
                 }
-                return Ok(entries);
+                return Ok(Index::Cached(records));
             }
             Err(err) => {
                 eprintln!("Cache read failed, rebuilding: {}", err);
@@ -308,14 +361,14 @@ fn load_cache(
         .and_then(|mut child| child.wait())
         .is_ok_and(|status| status.success());
     if built {
-        if let Ok(entries) = load_cache_from_file(&scope.cache_file("txt")) {
-            return Ok(entries);
+        if let Ok(records) = fs::read_to_string(scope.cache_file("txt")) {
+            return Ok(Index::Cached(records));
         }
     }
 
     // A full disk or read-only cache directory should not break the search.
     eprintln!("Failed to build the file cache, scanning directly");
-    scan_entries(scope)
+    scan_entries(scope).map(Index::Scanned)
 }
 
 /// Collect the entries under the scope's root into a flat index.
@@ -410,21 +463,6 @@ fn is_ignored_by(ignore: &str, file_name: &str, path: &Path) -> bool {
 
 fn default_cache_root() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
-}
-
-/// Read the records written by [`store_cache`]: a type flag and a path, ended
-/// by NUL, the one byte that cannot occur in a path.
-fn load_cache_from_file(path: &Path) -> io::Result<Vec<CacheEntry>> {
-    Ok(fs::read_to_string(path)?
-        .split_terminator('\0')
-        .filter_map(|record| {
-            let (flag, path) = record.split_at_checked(1)?;
-            Some(CacheEntry {
-                path: path.to_string(),
-                is_dir: flag == "D",
-            })
-        })
-        .collect())
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -773,6 +811,7 @@ mod tests {
             glob: None,
             use_cache: false,
             include_hidden: false,
+            limit: 10,
         };
         assert!(recent_only.fetch("", &mru, &matcher).is_empty());
 
@@ -854,16 +893,9 @@ mod tests {
 
     #[test]
     fn fast_filename_extraction() {
-        fn extract_filename(path: &str) -> &str {
-            path.rsplit_once('/').map(|(_, f)| f).unwrap_or(path)
-        }
-
-        assert_eq!(
-            extract_filename("/tmp/project/database.backup"),
-            "database.backup"
-        );
-        assert_eq!(extract_filename("database.backup"), "database.backup");
-        assert_eq!(extract_filename("/"), "");
-        assert_eq!(extract_filename("/home/user/.git"), ".git");
+        assert_eq!(file_name("/tmp/project/database.backup"), "database.backup");
+        assert_eq!(file_name("database.backup"), "database.backup");
+        assert_eq!(file_name("/"), "");
+        assert_eq!(file_name("/home/user/.git"), ".git");
     }
 }

@@ -2,7 +2,7 @@ mod core;
 mod mru;
 mod provider;
 
-use crate::core::PickerItem;
+use crate::core::{keep_best, rank, PickerItem};
 use crate::mru::MruCache;
 use crate::provider::{
     desktop::{self, DesktopProvider},
@@ -519,6 +519,7 @@ fn main() {
                         glob: glob.as_deref(),
                         use_cache: !no_cache,
                         include_hidden,
+                        limit,
                     };
                     results.extend(files_provider.fetch(&query, &mru, &matcher));
                 } else if let Some(src_config) =
@@ -603,6 +604,7 @@ fn main() {
                         glob: glob.as_deref(),
                         use_cache: !no_cache,
                         include_hidden,
+                        limit,
                     };
                     results.extend(files_provider.fetch(search_query, &mru, &matcher));
                 }
@@ -613,19 +615,9 @@ fn main() {
                 results.sort_by_key(|item| std::cmp::Reverse(item.score));
                 results.truncate(limit);
             } else {
-                let by_rank = |a: &PickerItem, b: &PickerItem| {
-                    b.score
-                        .cmp(&a.score)
-                        .then_with(|| a.path.len().cmp(&b.path.len()))
-                        .then_with(|| a.path.cmp(&b.path))
-                };
-
-                // Partition down to the top `limit` before sorting: a home-dir
-                // scan can yield hundreds of thousands of items per keystroke.
-                if results.len() > limit {
-                    results.select_nth_unstable_by(limit, by_rank);
-                    results.truncate(limit);
-                }
+                let by_rank =
+                    |a: &PickerItem, b: &PickerItem| rank((a.score, &a.path), (b.score, &b.path));
+                keep_best(&mut results, limit, by_rank);
                 results.sort_by(by_rank);
             }
 
