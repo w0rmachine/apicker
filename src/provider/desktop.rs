@@ -273,10 +273,8 @@ fn build_item(
         boost
     } else if let Some(s) = matcher.fuzzy_match(&entry.name, query) {
         s + boost
-    } else if let Some(s) = matcher.fuzzy_match(&program, query) {
-        (s - 10) + boost
     } else {
-        return None;
+        matcher.fuzzy_match(&program, query)? - 10 + boost
     };
 
     let icon = if entry.icon.is_empty() {

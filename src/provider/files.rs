@@ -86,10 +86,9 @@ impl<'a> Provider for FilesProvider<'a> {
                             (boost, file_name.to_string())
                         } else if let Some(s) = matcher.fuzzy_match(file_name, query) {
                             (s + boost, file_name.to_string())
-                        } else if let Some(s) = matcher.fuzzy_match(&entry.path, query) {
-                            (s - 10 + boost, entry.path.clone())
                         } else {
-                            return None;
+                            let s = matcher.fuzzy_match(&entry.path, query)?;
+                            (s - 10 + boost, entry.path.clone())
                         };
 
                         let icon = determine_icon(path, entry.is_dir);
