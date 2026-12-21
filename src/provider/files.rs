@@ -380,24 +380,33 @@ fn matches_glob_filter(path: &Path, pattern: Option<&str>) -> bool {
 }
 
 fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let pattern = pattern.as_bytes();
-    let text = text.as_bytes();
+    if text.is_ascii() {
+        wildcard_match_units(pattern.as_bytes(), text.as_bytes(), b'?', b'*')
+    } else {
+        // `?` stands for a character, not for one of its bytes.
+        let pattern: Vec<char> = pattern.chars().collect();
+        let text: Vec<char> = text.chars().collect();
+        wildcard_match_units(&pattern, &text, '?', '*')
+    }
+}
+
+fn wildcard_match_units<T: PartialEq + Copy>(pattern: &[T], text: &[T], any: T, star: T) -> bool {
     let (mut pattern_index, mut text_index) = (0, 0);
     let mut star_index = None;
     let mut star_text_index = 0;
 
     while text_index < text.len() {
         if pattern_index < pattern.len()
-            && (pattern[pattern_index] == b'?' || pattern[pattern_index] == text[text_index])
+            && (pattern[pattern_index] == any || pattern[pattern_index] == text[text_index])
         {
             pattern_index += 1;
             text_index += 1;
-        } else if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == star {
             star_index = Some(pattern_index);
             pattern_index += 1;
             star_text_index = text_index;
-        } else if let Some(star) = star_index {
-            pattern_index = star + 1;
+        } else if let Some(index) = star_index {
+            pattern_index = index + 1;
             star_text_index += 1;
             text_index = star_text_index;
         } else {
@@ -405,7 +414,7 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
         }
     }
 
-    while pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+    while pattern_index < pattern.len() && pattern[pattern_index] == star {
         pattern_index += 1;
     }
 
@@ -586,6 +595,8 @@ mod tests {
         assert!(wildcard_match("file-?.backup", "file-1.backup"));
         assert!(!wildcard_match("file-?.backup", "file-12.backup"));
         assert!(!wildcard_match("*.backup", "database.backup.old"));
+        assert!(wildcard_match("caf?.txt", "café.txt"));
+        assert!(!wildcard_match("caf??.txt", "café.txt"));
     }
 
     #[test]
