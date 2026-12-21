@@ -59,6 +59,7 @@ dependencies = [
  "clap",
  "dirs",
  "fuzzy-matcher",
+ "libc",
  "rayon",
  "serde",
  "serde_json",

@@ -6,7 +6,9 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
 
 use crate::MRU_BOOST_FACTOR;
 
@@ -68,14 +70,14 @@ impl DesktopProvider<'_> {
         let mut resolved: HashSet<String> = HashSet::new();
 
         for dir in dirs {
-            let Ok(read_dir) = fs::read_dir(dir) else {
-                continue;
-            };
-
-            // `read_dir` order is unspecified; sort for deterministic output.
-            let mut paths: Vec<PathBuf> = read_dir
+            // Follow links: Nix profiles are trees of symlinks into the store.
+            // Directory order is unspecified; sort for deterministic output.
+            let mut paths: Vec<PathBuf> = WalkDir::new(dir)
+                .follow_links(true)
+                .into_iter()
                 .filter_map(Result::ok)
-                .map(|entry| entry.path())
+                .filter(|entry| !entry.file_type().is_dir())
+                .map(|entry| entry.into_path())
                 .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("desktop"))
                 .collect();
             paths.sort();
@@ -97,7 +99,7 @@ impl DesktopProvider<'_> {
                     continue;
                 }
 
-                let Some(entry) = load_entry(&path) else {
+                let Ok(entry) = load_entry(&path) else {
                     continue;
                 };
 
@@ -149,7 +151,9 @@ pub fn application_dirs() -> Vec<PathBuf> {
     }
 
     let data_dirs = std::env::var("XDG_DATA_DIRS")
-        .unwrap_or_else(|_| "/usr/local/share:/usr/share".to_string());
+        .ok()
+        .filter(|dirs| !dirs.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
     for dir in data_dirs.split(':') {
         if dir.trim().is_empty() {
             continue;
@@ -158,6 +162,14 @@ pub fn application_dirs() -> Vec<PathBuf> {
     }
 
     dirs
+}
+
+/// Whether `path` is a launcher from one of the indexed application
+/// directories, as opposed to a `.desktop` file that merely turned up in a
+/// file search.
+pub fn is_indexed_launcher(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some("desktop")
+        && application_dirs().iter().any(|dir| path.starts_with(dir))
 }
 
 fn push_unique(dirs: &mut Vec<PathBuf>, candidate: PathBuf) {
@@ -228,9 +240,13 @@ fn is_excluded(excluded: &HashSet<String>, id: &str, path: &Path) -> bool {
     excluded.contains(stem)
 }
 
-fn load_entry(path: &Path) -> Option<DesktopEntry> {
-    let content = fs::read_to_string(path).ok()?;
-    Some(desktop_spec::parse_desktop_entry(&content))
+/// Read and parse a `.desktop` file, tolerating stray non-UTF-8 bytes: one in
+/// a comment or a translation must not hide the whole application.
+pub fn load_entry(path: &Path) -> io::Result<DesktopEntry> {
+    let content = fs::read(path)?;
+    Ok(desktop_spec::parse_desktop_entry(&String::from_utf8_lossy(
+        &content,
+    )))
 }
 
 /// Stable MRU key for a desktop launcher: its resolved argv.
@@ -242,8 +258,7 @@ fn load_entry(path: &Path) -> Option<DesktopEntry> {
 ///
 /// ponytail: reads the file on every desktop launch; fine at CLI cadence.
 pub fn desktop_mru_key(path: &Path) -> Option<String> {
-    let content = fs::read_to_string(path).ok()?;
-    let entry = desktop_spec::parse_desktop_entry(&content);
+    let entry = load_entry(path).ok()?;
     let argv = desktop_spec::exec_to_argv(entry.exec.as_deref()?, &entry, Some(path))?;
     Some(argv.join(" "))
 }
@@ -273,10 +288,8 @@ fn build_item(
         boost
     } else if let Some(s) = matcher.fuzzy_match(&entry.name, query) {
         s + boost
-    } else if let Some(s) = matcher.fuzzy_match(&program, query) {
-        (s - 10) + boost
     } else {
-        return None;
+        matcher.fuzzy_match(&program, query)? - 10 + boost
     };
 
     let icon = if entry.icon.is_empty() {
@@ -376,6 +389,29 @@ mod tests {
         let mut names: Vec<String> = items.iter().map(|i| i.text.clone()).collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn indexer_descends_into_subdirectories() {
+        let high = fixture_dir().join("applications");
+        let low = fixture_dir().join("applications");
+        let entry = |name| format!("[Desktop Entry]\nType=Application\nName={name}\nExec=true\n");
+        write_desktop(&high.join("kde"), "kate.desktop", &entry("Kate"));
+        // Same desktop-file ID as `kde/kate.desktop`, so it is overridden.
+        write_desktop(&low, "kde-kate.desktop", &entry("SystemKate"));
+
+        assert_eq!(names(&index(&[high, low], &[], &[])), vec!["Kate"]);
+    }
+
+    #[test]
+    fn indexer_tolerates_invalid_utf8() {
+        let dir = fixture_dir();
+        fs::write(
+            dir.join("latin1.desktop"),
+            b"[Desktop Entry]\n# caf\xe9\nType=Application\nName=Cafe\nExec=true\n",
+        )
+        .expect("write desktop file");
+        assert_eq!(names(&index(&[dir], &[], &[])), vec!["Cafe"]);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 # apicker configuration example
 # Copy this file to ~/.config/apicker/config.toml to customize.
 
-# Rebuild the file cache if it is older than this many seconds.
+# Rebuild the file cache if it is older than this many seconds. This happens in
+# the background: the search that notices still answers from the old cache.
 # Set to 0 to only rebuild on metadata/config/root changes.
 cache_ttl_seconds = 3600
 
@@ -17,7 +18,8 @@ use_default_ignores = true
 # Default: false
 include_hidden = false
 
-# Additional directories to ignore when scanning for files.
+# Additional directories to ignore when scanning for files: a name ignores
+# every directory called that, an absolute path ignores just that one.
 ignore_dirs = ["node_modules", "target"]
 
 # Escape hatch for desktop launchers that are mislabeled upstream.
@@ -33,9 +35,10 @@ ignore_dirs = ["node_modules", "target"]
 desktop_exclude = ["example-url-handler.desktop"]
 
 
-# Action scripts are run with `sh -c`. Every `{item}` placeholder is
-# substituted as a single-quoted shell literal, so use it bare:
-# `echo {item}` is correct, `echo "{item}"` passes the quotes to the program.
+# Action scripts are run with `sh -c`. Every `{item}` placeholder stands for
+# the picked text as a single argument: `echo {item}`, `echo "{item}"` and
+# `echo '{item}'` all work. Avoid it inside `"$(...)"`; quotes nested that way
+# are not recognized.
 # Source scripts that do not finish within 10 seconds are killed.
 
 [[sources]]

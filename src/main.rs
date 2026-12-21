@@ -2,13 +2,12 @@ mod core;
 mod mru;
 mod provider;
 
-use crate::core::PickerItem;
+use crate::core::{keep_best, rank, PickerItem};
 use crate::mru::MruCache;
 use crate::provider::{
     desktop::{self, DesktopProvider},
     desktop_spec,
-    files::rebuild_cache,
-    files::FilesProvider,
+    files::{rebuild_cache, refresh_cache, FilesProvider, Scope},
     Provider,
 };
 
@@ -17,7 +16,8 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -102,6 +102,10 @@ enum Commands {
         /// Index dotfiles and dot-directories as well
         #[arg(long)]
         hidden: bool,
+
+        /// Do nothing if the cache is up to date
+        #[arg(long)]
+        if_stale: bool,
     },
     /// List available custom source configurations
     ListScripts,
@@ -206,9 +210,8 @@ fn load_config() -> Config {
 /// Bounded by `timeout`: a hung script must not block the whole search, because
 /// the QML frontend spawns one `apicker search` per keystroke.
 ///
-/// ponytail: only the direct child is killed, so a backgrounded grandchild is
-/// left running. Killing the process group (setsid) is the upgrade path if a
-/// script ever daemonizes and outlives the picker.
+/// The script runs in its own process group so that a timeout kills everything
+/// it started, not just the `sh` that a pipeline runs under.
 fn run_source_script(script: &str, timeout: Duration) -> std::io::Result<Vec<String>> {
     let start = Instant::now();
 
@@ -218,6 +221,7 @@ fn run_source_script(script: &str, timeout: Duration) -> std::io::Result<Vec<Str
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()?;
 
     // Drain stdout on a helper thread: a chatty script would otherwise block
@@ -230,19 +234,26 @@ fn run_source_script(script: &str, timeout: Duration) -> std::io::Result<Vec<Str
         let _ = sender.send(result);
     });
 
+    // Wait for end of output first: it wakes up at once, where polling for the
+    // exit status would add its interval to every search.
+    let Ok(stdout_bytes) = receiver.recv_timeout(timeout) else {
+        kill_process_group(&mut child);
+        return Err(timed_out(timeout));
+    };
+    let stdout_bytes = stdout_bytes?;
+
+    // The exit normally follows immediately, so start with a short interval.
+    let mut interval = Duration::from_micros(100);
     let status = loop {
         match child.try_wait()? {
             Some(status) => break status,
             None if start.elapsed() >= timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("Script timed out after {:?}", timeout),
-                ));
+                kill_process_group(&mut child);
+                return Err(timed_out(timeout));
             }
-            None => std::thread::sleep(Duration::from_millis(20)),
+            None => std::thread::sleep(interval),
         }
+        interval = (interval * 2).min(Duration::from_millis(20));
     };
 
     if !status.success() {
@@ -252,16 +263,6 @@ fn run_source_script(script: &str, timeout: Duration) -> std::io::Result<Vec<Str
         )));
     }
 
-    // Bounded receive rather than `join()`: if `sh` backgrounded a child that
-    // still holds the write end of the pipe, joining would hang forever.
-    let remaining = timeout.saturating_sub(start.elapsed());
-    let stdout_bytes = receiver.recv_timeout(remaining).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("Script held stdout open past {:?}", timeout),
-        )
-    })??;
-
     let stdout_str = String::from_utf8_lossy(&stdout_bytes);
     let items = stdout_str
         .lines()
@@ -270,6 +271,21 @@ fn run_source_script(script: &str, timeout: Duration) -> std::io::Result<Vec<Str
         .collect();
 
     Ok(items)
+}
+
+fn timed_out(timeout: Duration) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("Script timed out after {timeout:?}"),
+    )
+}
+
+/// Kill a child that was spawned with `process_group(0)`, and its descendants.
+fn kill_process_group(child: &mut std::process::Child) {
+    // SAFETY: kill(2) takes no pointers. The child has not been waited for, so
+    // its PID, which is also the group ID, cannot have been reused.
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    let _ = child.wait();
 }
 
 /// Rewrite `{item}` into a positional shell argument, keeping its quote context.
@@ -298,6 +314,15 @@ fn action_script(template: &str) -> String {
             .chars()
             .next()
             .expect("index is a char boundary");
+
+        // Copy comments verbatim: an apostrophe in one opens no quote.
+        if c == '#' && quote.is_none() && out.chars().next_back().is_none_or(char::is_whitespace) {
+            let end = template[i..].find('\n').map_or(template.len(), |n| i + n);
+            out.push_str(&template[i..end]);
+            i = end;
+            continue;
+        }
+
         out.push(c);
         let mut advance = c.len_utf8();
 
@@ -326,36 +351,65 @@ fn action_script(template: &str) -> String {
 /// vector according to the Desktop Entry specification. The argv is spawned
 /// directly — never through `sh -c` — so `Exec` values cannot inject shell
 /// commands and field codes are handled per spec rather than by string hacks.
-fn launch_desktop_entry(desktop_path: &str) {
+fn launch_desktop_entry(desktop_path: &str) -> Result<(), String> {
     // ponytail: re-reads the entry at launch time; cache if launch latency ever matters.
-    let path = PathBuf::from(desktop_path);
-    let content = match fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(e) => {
-            eprintln!("Failed to read desktop entry '{}': {}", desktop_path, e);
-            return;
-        }
-    };
-
-    let entry = desktop_spec::parse_desktop_entry(&content);
-    let Some(argv) = desktop_spec::exec_to_argv(
+    let path = Path::new(desktop_path);
+    let entry = desktop::load_entry(path)
+        .map_err(|e| format!("Failed to read desktop entry '{desktop_path}': {e}"))?;
+    let mut argv = desktop_spec::exec_to_argv(
         entry.exec.as_deref().unwrap_or_default(),
         &entry,
-        Some(path.as_path()),
-    ) else {
-        eprintln!(
-            "Desktop entry '{}' has no runnable Exec command.",
-            desktop_path
-        );
-        return;
-    };
+        Some(path),
+    )
+    .ok_or_else(|| format!("Desktop entry '{desktop_path}' has no runnable Exec command."))?;
+    if entry.terminal {
+        let mut in_terminal = desktop_spec::terminal_command()
+            .ok_or_else(|| format!("'{}' needs a terminal emulator; set $TERMINAL.", entry.name))?;
+        in_terminal.append(&mut argv);
+        argv = in_terminal;
+    }
 
     let (program, args) = argv.split_first().expect("argv is non-empty");
     let mut command = std::process::Command::new(program);
     command.args(args);
-    match spawn_detached(&mut command) {
-        Ok(_) => {}
-        Err(e) => eprintln!("Failed to launch '{}': {}", program, e),
+    // A stale directory should not keep the application from starting.
+    if let Some(dir) = entry.working_dir.filter(|dir| Path::new(dir).is_dir()) {
+        command.current_dir(dir);
+    }
+    spawn_detached(&mut command)
+        .map(drop)
+        .map_err(|e| format!("Failed to launch '{program}': {e}"))
+}
+
+/// Run the action for a picked item: launch it, run its source's action, or
+/// open it with `xdg-open`.
+fn execute_item(config: &Config, source: Option<&str>, item: &str) -> Result<(), String> {
+    match source {
+        Some("desktop") => launch_desktop_entry(item),
+        Some(name) => {
+            let source = config
+                .sources
+                .iter()
+                .find(|s| s.name == name)
+                .ok_or_else(|| format!("Source '{name}' not found in config."))?;
+            // "apicker" becomes $0 so the child opens $1, the item.
+            let mut command = std::process::Command::new("sh");
+            command
+                .arg("-c")
+                .arg(action_script(&source.action))
+                .arg("apicker")
+                .arg(item);
+            spawn_detached(&mut command)
+                .map(drop)
+                .map_err(|e| format!("Failed to spawn action process: {e}"))
+        }
+        None => {
+            let mut command = std::process::Command::new("xdg-open");
+            command.arg(item);
+            spawn_detached(&mut command)
+                .map(drop)
+                .map_err(|e| format!("Failed to run xdg-open for '{item}': {e}"))
+        }
     }
 }
 
@@ -375,11 +429,12 @@ const DEFAULT_IGNORES: &[&str] = &[
     "build",
     "dist",
     ".cache",
-    "proc",
-    "sys",
-    "dev",
-    "run",
-    "tmp",
+    // Absolute, so that `~/dev` or a project's `tmp` is still indexed.
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run",
+    "/tmp",
 ];
 
 /// Merge configured ignore dirs with the built-in list, keeping order and
@@ -395,6 +450,30 @@ fn resolve_ignores(config: &Config, no_default_ignores: bool) -> Vec<String> {
         }
     }
     ignores
+}
+
+/// Resolve a `--root` against the current directory, so that results can be
+/// opened from anywhere and the cache knows which directory it describes.
+fn absolute_root(root: PathBuf) -> PathBuf {
+    // Collecting the components drops a trailing slash.
+    std::path::absolute(&root).map_or(root, |path| path.components().collect())
+}
+
+/// Print `value` as one line of JSON.
+///
+/// `println!` panics when the reader has gone away, which is routine for a
+/// frontend that cancels a search on the next keystroke.
+fn print_json<T: Serialize + ?Sized>(value: &T) {
+    let result = serde_json::to_string(value)
+        .map_err(std::io::Error::from)
+        .and_then(|json| writeln!(std::io::stdout().lock(), "{json}"));
+    match result {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            eprintln!("Error writing results: {e}");
+            std::process::exit(1);
+        }
+        _ => {}
+    }
 }
 
 fn main() {
@@ -416,9 +495,11 @@ fn main() {
         } => {
             let matcher = SkimMatcherV2::default().ignore_case();
             let mut results: Vec<PickerItem> = Vec::new();
+            let mut keep_source_order = false;
             let mru = MruCache::load();
             let file_options_requested = root.is_some() || glob.is_some() || no_cache;
             let include_hidden = hidden || config.include_hidden;
+            let root = root.map(absolute_root);
 
             let final_ignores = resolve_ignores(&config, no_default_ignores);
 
@@ -432,16 +513,19 @@ fn main() {
                 } else if source_name == "files" {
                     let files_provider = FilesProvider {
                         ignore_dirs: &final_ignores,
+                        no_default_ignores,
                         root_dir: root.as_deref().or(config.root_dir.as_deref()),
                         cache_ttl_seconds: config.cache_ttl_seconds,
                         glob: glob.as_deref(),
                         use_cache: !no_cache,
                         include_hidden,
+                        limit,
                     };
                     results.extend(files_provider.fetch(&query, &mru, &matcher));
                 } else if let Some(src_config) =
                     config.sources.iter().find(|s| s.name == source_name)
                 {
+                    keep_source_order = true;
                     match run_source_script(&src_config.script, SOURCE_SCRIPT_TIMEOUT) {
                         Ok(items) => {
                             for item in items {
@@ -514,96 +598,94 @@ fn main() {
                 if !sources_only {
                     let files_provider = FilesProvider {
                         ignore_dirs: &final_ignores,
+                        no_default_ignores,
                         root_dir: root.as_deref().or(config.root_dir.as_deref()),
                         cache_ttl_seconds: config.cache_ttl_seconds,
                         glob: glob.as_deref(),
                         use_cache: !no_cache,
                         include_hidden,
+                        limit,
                     };
                     results.extend(files_provider.fetch(search_query, &mru, &matcher));
                 }
             }
 
-            let by_rank = |a: &PickerItem, b: &PickerItem| {
-                b.score
-                    .cmp(&a.score)
-                    .then_with(|| a.path.len().cmp(&b.path.len()))
-            };
-
-            // Partition down to the top `limit` before sorting: a home-dir
-            // scan can yield hundreds of thousands of items per keystroke.
-            if results.len() > limit {
-                results.select_nth_unstable_by(limit, by_rank);
+            if keep_source_order {
+                // Stable, so equal scores stay in the order the script printed.
+                results.sort_by_key(|item| std::cmp::Reverse(item.score));
                 results.truncate(limit);
+            } else {
+                let by_rank =
+                    |a: &PickerItem, b: &PickerItem| rank((a.score, &a.path), (b.score, &b.path));
+                keep_best(&mut results, limit, by_rank);
+                results.sort_by(by_rank);
             }
-            results.sort_by(by_rank);
 
-            match serde_json::to_string(&results) {
-                Ok(json) => println!("{}", json),
-                Err(e) => eprintln!("Error serializing search results: {}", e),
-            }
+            print_json(&results);
         }
         Commands::Execute { source, item } => {
-            // Desktop entries are scored against their resolved argv (see
-            // `desktop::build_item`), so the MRU write must use the same key
-            // instead of the desktop-file path.
+            // "files" is a valid search source, so a frontend that passes the
+            // source back must get the default open action.
+            let source = match source {
+                Some(name) if name == "files" => None,
+                // The combined search view has no source to pass back, so
+                // recognize launchers by where they live.
+                None if desktop::is_indexed_launcher(Path::new(&item)) => {
+                    Some("desktop".to_string())
+                }
+                other => other,
+            }; // Desktop entries are scored against their resolved argv (see
+               // `desktop::build_item`), so the MRU write must use the same key
+               // instead of the desktop-file path.
             let mru_key = match source.as_deref() {
                 Some("desktop") => desktop::desktop_mru_key(Path::new(&item)),
                 _ => None,
             }
             .unwrap_or_else(|| item.clone());
 
-            let mut mru = MruCache::load();
-            mru.increment(&mru_key);
-            mru.save();
+            if let Err(e) = execute_item(&config, source.as_deref(), &item) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
 
-            if source.as_deref() == Some("desktop") {
-                launch_desktop_entry(&item);
-            } else if let Some(src_name) = source {
-                if let Some(src_config) = config.sources.iter().find(|s| s.name == src_name) {
-                    // "apicker" becomes $0 so the child opens $1, the item.
-                    let mut command = std::process::Command::new("sh");
-                    command
-                        .arg("-c")
-                        .arg(action_script(&src_config.action))
-                        .arg("apicker")
-                        .arg(&item);
-                    match spawn_detached(&mut command) {
-                        Ok(_) => {}
-                        Err(e) => eprintln!("Failed to spawn action process: {}", e),
-                    }
-                } else {
-                    eprintln!("Source '{}' not found in config.", src_name);
-                }
-            } else {
-                let mut command = std::process::Command::new("xdg-open");
-                command.arg(&item);
-                match spawn_detached(&mut command) {
-                    Ok(_) => {}
-                    Err(e) => eprintln!("Failed to run xdg-open for '{}': {}", item, e),
-                }
+            if let Err(e) = MruCache::record(&mru_key) {
+                eprintln!("Failed to save usage history: {e}");
             }
         }
         Commands::RebuildCache {
             root,
             no_default_ignores,
             hidden,
+            if_stale,
         } => {
             let root_dir = root
+                .map(absolute_root)
                 .or_else(|| config.root_dir.clone())
                 .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
             let final_ignores = resolve_ignores(&config, no_default_ignores);
             let include_hidden = hidden || config.include_hidden;
+            let scope = Scope {
+                root: &root_dir,
+                ignore_dirs: &final_ignores,
+                include_hidden,
+            };
+            if if_stale {
+                if let Err(e) = refresh_cache(&scope, config.cache_ttl_seconds) {
+                    eprintln!("Failed to refresh cache: {}", e);
+                    std::process::exit(1);
+                }
+                return;
+            }
             println!("Scanning directory {:?} to rebuild cache...", root_dir);
-            match rebuild_cache(&root_dir, &final_ignores, include_hidden) {
-                Ok(paths) => println!("Cache rebuilt successfully with {} items.", paths.len()),
-                Err(e) => eprintln!("Failed to rebuild cache: {}", e),
+            match rebuild_cache(&scope) {
+                Ok(count) => println!("Cache rebuilt successfully with {count} items."),
+                Err(e) => {
+                    eprintln!("Failed to rebuild cache: {}", e);
+                    std::process::exit(1);
+                }
             }
         }
-        Commands::ListScripts => match serde_json::to_string(&config.sources) {
-            Ok(json) => println!("{}", json),
-            Err(e) => eprintln!("Error serializing scripts: {}", e),
-        },
+        Commands::ListScripts => print_json(&config.sources),
     }
 }
 
@@ -633,12 +715,32 @@ mod tests {
     }
 
     #[test]
+    fn source_script_timeout_kills_the_whole_pipeline() {
+        let marker = std::env::temp_dir().join(format!("apicker-orphan-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let script = format!("(sleep 0.6; touch '{}') | cat", marker.display());
+
+        run_source_script(&script, Duration::from_millis(200))
+            .expect_err("a sleeping script must not succeed");
+        std::thread::sleep(Duration::from_millis(800));
+        assert!(!marker.exists(), "part of the pipeline survived");
+    }
+
+    #[test]
     fn action_placeholder_becomes_a_safe_positional_argument() {
         assert_eq!(action_script("echo {item}"), r#"echo "$1""#);
         assert_eq!(action_script(r#"echo "{item}""#), r#"echo "$1""#);
         assert_eq!(
             action_script("echo 'pre {item} post'"),
             r#"echo 'pre '"$1"' post'"#
+        );
+    }
+
+    #[test]
+    fn action_comments_do_not_affect_quoting() {
+        assert_eq!(
+            action_script("# don't log {item}\necho {item} # it's done\necho a#'{item}'"),
+            "# don't log {item}\necho \"$1\" # it's done\necho a#''\"$1\"''"
         );
     }
 

@@ -38,6 +38,9 @@ Specification rather than scanning blindly:
   file path, `%i` expands to `--icon <name>`, `%%` is a literal `%`). Launches
   are spawned directly, **never through `sh -c`**, so `Exec` values cannot
   inject shell commands.
+* **Terminal programs:** `Terminal=true` entries (`btop`, `nvim`, ...) open in
+  `$TERMINAL`, which may include arguments, or else in the first known terminal
+  emulator found on `$PATH`.
 
 If an entry is genuinely mislabeled upstream, add it to `desktop_exclude` in
 `~/.config/apicker/config.toml` as an escape hatch:
@@ -85,8 +88,8 @@ programs.apicker = {
           echo "Reboot"
           echo "Logout"
         '';
-        # `{item}` is substituted as a single-quoted shell literal. Use it bare;
-        # wrapping it in quotes makes those quotes part of the value.
+        # `{item}` stands for the picked text as a single shell argument,
+        # with or without quotes around it.
         action = ''
           case {item} in
             Shutdown) systemctl poweroff ;;
@@ -130,7 +133,9 @@ For exact file-picking patterns, pass a root and glob:
 apicker search --source files --root / --glob '*.backup' --query ''
 ```
 
-By default, file searches use the cached index for speed. Add `--no-cache` when you need a live filesystem scan:
+By default, file searches use the cached index for speed. An outdated index still answers at once
+and is refreshed in the background, so a new file can take one more search to show up.
+Add `--no-cache` when you need a live filesystem scan:
 
 ```sh
 apicker search --source files --root / --glob '*.backup' --no-cache
@@ -150,8 +155,9 @@ or `.env` become findable:
 apicker search --source files --root ~ --hidden --query env
 ```
 
-The flag also applies to `apicker rebuild-cache --hidden`; a cache built with hidden
-files is not reused for a normal search and vice-versa.
+The flag also applies to `apicker rebuild-cache --hidden`. Every combination of root,
+ignore list and `--hidden` has its own cache, so pass `rebuild-cache` the same options
+as the search it is for. Caches that are not refreshed for 30 days are deleted.
 
 ### Calling `execute`
 

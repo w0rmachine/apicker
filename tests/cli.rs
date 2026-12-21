@@ -83,13 +83,19 @@ impl TestEnv {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(BIN)
+        self.command(args).output().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(BIN);
+        command
             .args(args)
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", &self.config_home)
             .env("XDG_CACHE_HOME", &self.cache_home)
             .env("XDG_DATA_HOME", &self.data_home)
             .env("XDG_DATA_DIRS", &self.system_data)
+            .env_remove("TERMINAL")
             .env(
                 "PATH",
                 format!(
@@ -97,9 +103,8 @@ impl TestEnv {
                     self.bin.display(),
                     std::env::var("PATH").unwrap_or_default()
                 ),
-            )
-            .output()
-            .unwrap()
+            );
+        command
     }
 
     fn search(&self, args: &[&str]) -> Value {
@@ -117,7 +122,17 @@ impl TestEnv {
     }
 
     fn cache_file(&self) -> PathBuf {
-        self.cache_home.join("apicker/paths.txt")
+        let mut files = self.cache_files();
+        assert_eq!(files.len(), 1, "{files:?}");
+        files.remove(0)
+    }
+
+    fn cache_files(&self) -> Vec<PathBuf> {
+        fs::read_dir(self.cache_home.join("apicker"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "txt"))
+            .collect()
     }
 
     fn mru_file(&self) -> PathBuf {
@@ -153,8 +168,10 @@ fn assert_success(out: &Output) {
 fn wait_for(path: &Path) -> String {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if let Ok(content) = fs::read_to_string(path) {
-            return content;
+        // The shell creates the file before it writes to it.
+        match fs::read_to_string(path) {
+            Ok(content) if !content.is_empty() => return content,
+            _ => {}
         }
         sleep(Duration::from_millis(20));
     }
@@ -492,4 +509,339 @@ fn empty_query_lists_sources_and_apps() {
         "{all:?}"
     );
     assert!(all.iter().any(|item| item["text"] == "Test App"), "{all:?}");
+}
+
+/// Install a fake `xdg-open` that records its argument in the returned file.
+fn fake_xdg_open(env: &TestEnv) -> PathBuf {
+    let marker = env.root.join("xdg-marker");
+    env.executable(
+        "xdg-open",
+        &format!(
+            "#!/bin/sh\nprintf '%s' \"$1\" > '{0}.tmp'; mv '{0}.tmp' '{0}'\n",
+            marker.display()
+        ),
+    );
+    marker
+}
+
+#[test]
+fn execute_with_the_files_source_opens_the_item() {
+    let env = TestEnv::new("files-source");
+    let marker = fake_xdg_open(&env);
+
+    let out = env.run(&["execute", "--source", "files", "--item", "/tmp/a file"]);
+    assert_success(&out);
+    assert_eq!(wait_for(&marker), "/tmp/a file");
+}
+
+#[test]
+fn desktop_items_launch_without_a_source() {
+    let env = TestEnv::new("desktop-no-source");
+    let opened = fake_xdg_open(&env);
+    let marker = env.root.join("launched");
+    let app = env.executable("app", &format!("#!/bin/sh\nmkdir '{}'\n", marker.display()));
+    env.desktop(
+        &env.data_home,
+        "app.desktop",
+        &format!(
+            "[Desktop Entry]\nType=Application\nName=App\nExec={}\n",
+            app.display()
+        ),
+    );
+
+    // The combined view returns the launcher without a `target_source`.
+    let json = env.search(&["--query", "App"]);
+    let path = json[0]["path"].as_str().unwrap();
+    assert_success(&env.run(&["execute", "--item", path]));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.exists() && Instant::now() < deadline {
+        sleep(Duration::from_millis(20));
+    }
+    assert!(marker.exists(), "launcher was not started");
+    assert!(!opened.exists(), "launcher was passed to xdg-open");
+}
+
+#[test]
+fn failed_execute_exits_nonzero_and_is_not_counted_as_a_use() {
+    let env = TestEnv::new("execute-failure");
+    let missing = env.data_home.join("applications/missing.desktop");
+    for args in [
+        ["execute", "--source", "no-such-source", "--item", "x"],
+        [
+            "execute",
+            "--source",
+            "desktop",
+            "--item",
+            missing.to_str().unwrap(),
+        ],
+    ] {
+        let out = env.run(&args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(!out.stderr.is_empty(), "{args:?}");
+    }
+    assert!(!env.mru_file().exists());
+}
+
+#[test]
+fn custom_source_keeps_the_script_order() {
+    let env = TestEnv::new("script-order");
+    env.config(&source_config(
+        "clipboard",
+        "printf '3 the newest entry\\n2 middle\\n1 old one\\n'",
+        "true",
+    ));
+
+    let json = env.search(&["--source", "clipboard", "--limit", "2"]);
+    let texts: Vec<&str> = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["3 the newest entry", "2 middle"]);
+}
+
+#[test]
+fn equally_ranked_results_are_ordered_by_path() {
+    let env = TestEnv::new("stable-order");
+    let scan = env.root.join("scan");
+    for i in (10..99).rev() {
+        env.write(scan.join(format!("note{i}")), b"");
+    }
+
+    let json = env.search(&[
+        "--source",
+        "files",
+        "--root",
+        scan.to_str().unwrap(),
+        "--query",
+        "note",
+        "--limit",
+        "3",
+    ]);
+    let texts: Vec<&str> = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["note10", "note11", "note12"]);
+}
+
+#[test]
+fn a_reader_that_went_away_is_not_a_crash() {
+    let env = TestEnv::new("broken-pipe");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = Command::new(BIN)
+        .arg("list-scripts")
+        .env("XDG_CONFIG_HOME", &env.config_home)
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert!(out.stderr.is_empty(), "{out:?}");
+}
+
+#[test]
+fn terminal_apps_are_started_in_a_terminal() {
+    let env = TestEnv::new("terminal");
+    let marker = env.root.join("terminal-marker");
+    // `xdg-terminal-exec` comes first when $TERMINAL cannot be found.
+    env.executable(
+        "xdg-terminal-exec",
+        &format!(
+            "#!/bin/sh\necho \"$@\" > '{0}.tmp'; mv '{0}.tmp' '{0}'\n",
+            marker.display()
+        ),
+    );
+    env.desktop(
+        &env.data_home,
+        "top.desktop",
+        "[Desktop Entry]\nType=Application\nName=Top\nExec=top -d 1\nTerminal=true\n",
+    );
+
+    let item = env.data_home.join("applications/top.desktop");
+    assert_success(&env.run(&[
+        "execute",
+        "--source",
+        "desktop",
+        "--item",
+        item.to_str().unwrap(),
+    ]));
+    assert_eq!(wait_for(&marker), "top -d 1\n");
+}
+
+#[test]
+fn desktop_entries_start_in_their_working_directory() {
+    let env = TestEnv::new("working-dir");
+    let app = env.executable("app", "#!/bin/sh\npwd -P > out.tmp; mv out.tmp out\n");
+    let dir = env.home.join("game");
+    fs::create_dir_all(&dir).unwrap();
+    env.desktop(
+        &env.data_home,
+        "game.desktop",
+        &format!(
+            "[Desktop Entry]\nType=Application\nName=Game\nExec={}\nPath={}\n",
+            app.display(),
+            dir.display()
+        ),
+    );
+
+    let item = env.data_home.join("applications/game.desktop");
+    assert_success(&env.run(&["execute", "--item", item.to_str().unwrap()]));
+    let expected = dir.canonicalize().unwrap();
+    assert_eq!(
+        wait_for(&dir.join("out")).trim(),
+        expected.to_str().unwrap()
+    );
+}
+
+#[test]
+fn default_ignores_do_not_hide_a_dev_directory() {
+    let env = TestEnv::new("home-dev");
+    env.write(env.home.join("dev/project.rs"), b"");
+    let json = env.search(&["--source", "files", "--query", "project"]);
+    assert_eq!(json.as_array().unwrap().len(), 1, "{json}");
+}
+
+#[test]
+fn a_missing_root_does_not_wipe_the_cache() {
+    let env = TestEnv::new("missing-root");
+    let scan = env.root.join("scan");
+    env.write(scan.join("note.txt"), b"");
+    assert_success(&env.rebuild(&scan));
+    let cache = fs::read(env.cache_file()).unwrap();
+
+    let out = env.rebuild(&env.root.join("typo"));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Failed to rebuild cache"));
+    assert_eq!(fs::read(env.cache_file()).unwrap(), cache);
+}
+
+#[test]
+fn a_relative_root_is_resolved_against_the_current_directory() {
+    let env = TestEnv::new("relative-root");
+    for name in ["one", "two"] {
+        let dir = env.root.join(name);
+        env.write(dir.join(format!("note-{name}")), b"");
+        let out = env
+            .command(&["search", "--source", "files", "--root", ".", "-q", "note"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_success(&out);
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let expected = dir.canonicalize().unwrap().join(format!("note-{name}"));
+        assert_eq!(json[0]["path"], expected.to_str().unwrap());
+    }
+}
+
+#[test]
+fn files_are_found_when_the_cache_cannot_be_written() {
+    let env = TestEnv::new("no-cache-dir");
+    env.write(env.home.join("note.txt"), b"");
+    // A file where the cache directory should be; works as root, too.
+    fs::write(env.cache_home.join("apicker"), "").unwrap();
+
+    let json = env.search(&["--source", "files", "--query", "note"]);
+    assert_eq!(json.as_array().unwrap().len(), 1, "{json}");
+}
+
+#[test]
+fn searching_another_root_keeps_the_first_cache() {
+    let env = TestEnv::new("two-roots");
+    let (one, two) = (env.root.join("one"), env.root.join("two"));
+    env.write(one.join("note-one"), b"");
+    env.write(two.join("note-two"), b"");
+    let search = |root: &Path| {
+        let root = root.to_str().unwrap();
+        let json = env.search(&["--source", "files", "--root", root, "--query", "note"]);
+        assert_eq!(json.as_array().unwrap().len(), 1, "{json}");
+        json[0]["text"].as_str().unwrap().to_string()
+    };
+
+    assert_eq!(search(&one), "note-one");
+    let first = env.cache_file();
+    let built = fs::metadata(&first).unwrap().modified().unwrap();
+    assert_eq!(search(&two), "note-two");
+    assert_eq!(search(&one), "note-one");
+
+    assert_eq!(env.cache_files().len(), 2);
+    assert_eq!(fs::metadata(&first).unwrap().modified().unwrap(), built);
+}
+
+#[test]
+fn leftovers_of_killed_rebuilds_are_removed() {
+    let env = TestEnv::new("leftovers");
+    let old = env.cache_home.join("apicker/paths.txt.1.2.tmp");
+    let recent = env.cache_home.join("apicker/paths.txt.3.4.tmp");
+    env.write(old.clone(), b"");
+    env.write(recent.clone(), b"");
+    let two_hours_ago = std::time::SystemTime::now() - Duration::from_secs(7200);
+    let file = fs::File::options().write(true).open(&old).unwrap();
+    file.set_modified(two_hours_ago).unwrap();
+
+    assert_success(&env.rebuild(&env.home));
+    assert!(!old.exists());
+    assert!(
+        recent.exists(),
+        "may belong to a rebuild that is still running"
+    );
+}
+
+#[test]
+fn file_names_with_control_characters_survive_the_cache() {
+    let env = TestEnv::new("newline");
+    let path = env.home.join("note\nwith\tD");
+    env.write(path.clone(), b"");
+    env.search(&["--source", "files", "--query", "note"]);
+
+    let json = env.search(&["--source", "files", "--query", "note"]);
+    assert_eq!(json.as_array().unwrap().len(), 1, "{json}");
+    assert_eq!(json[0]["path"], path.to_str().unwrap());
+}
+
+#[test]
+fn an_outdated_cache_answers_at_once_and_is_refreshed_in_the_background() {
+    let env = TestEnv::new("background-refresh");
+    env.write(env.home.join("dir/note-old"), b"");
+    let search = || {
+        let json = env.search(&["--source", "files", "--query", "note"]);
+        json.as_array().unwrap().len()
+    };
+    assert_eq!(search(), 1);
+
+    // A change below the root is only noticed when the cache expires.
+    env.write(env.home.join("dir/note-new"), b"");
+    assert_eq!(search(), 1);
+    let metadata_file = env.cache_file().with_extension("json");
+    let mut metadata: Value = serde_json::from_slice(&fs::read(&metadata_file).unwrap()).unwrap();
+    metadata["built_at"] = 0.into();
+    fs::write(&metadata_file, metadata.to_string()).unwrap();
+
+    // Holding the lock stands in for a refresh that takes a long time.
+    let lock = fs::File::create(env.cache_file().with_extension("lock")).unwrap();
+    lock.lock().unwrap();
+    assert_eq!(search(), 1);
+    drop(lock);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while search() != 2 {
+        assert!(Instant::now() < deadline, "cache was not refreshed");
+        sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_damaged_cache_is_rebuilt() {
+    let env = TestEnv::new("damaged-cache");
+    env.write(env.home.join("note"), b"");
+    let args = ["--source", "files", "--query", "note"];
+    env.search(&args);
+    fs::write(env.cache_file(), b"\xff\xff").unwrap();
+    assert_eq!(env.search(&args).as_array().unwrap().len(), 1);
+    assert!(fs::read_to_string(env.cache_file()).is_ok());
 }

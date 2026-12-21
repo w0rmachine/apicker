@@ -8,14 +8,12 @@
 //! Everything here is pure (no filesystem discovery, no globals) so it can be
 //! unit tested in isolation.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 /// A single parsed `[Desktop Entry]` group.
 ///
 /// Only the keys relevant to visibility, launching and de-duplication are kept.
-/// Keys are stored verbatim (after unescaping) in `values` as well so callers
-/// can look up less common keys (e.g. `Name[de]` fallbacks) if they want.
+
 #[derive(Debug, Clone, Default)]
 pub struct DesktopEntry {
     /// Raw `Type=` value, if present.
@@ -24,6 +22,10 @@ pub struct DesktopEntry {
     pub hidden: bool,
     /// Raw `NoDisplay=` value parsed as a boolean.
     pub no_display: bool,
+    /// `Terminal=true`: the program must run inside a terminal emulator.
+    pub terminal: bool,
+    /// `Path=` value: the working directory to start the program in.
+    pub working_dir: Option<String>,
     /// Raw `TryExec=` value, if present.
     pub try_exec: Option<String>,
     /// `OnlyShowIn=` split on `;`, empty when the key is absent.
@@ -34,11 +36,9 @@ pub struct DesktopEntry {
     pub name: String,
     /// Raw `Icon=` value.
     pub icon: String,
-    /// Raw `Exec=` value (field codes not yet expanded).
+    /// `Exec=` value with string escapes undone (quoting and field codes are
+    /// left to [`exec_to_argv`]).
     pub exec: Option<String>,
-    /// Every `Key=Value` pair seen in `[Desktop Entry]` (last wins), used for
-    /// localized lookups and diagnostics.
-    pub values: HashMap<String, String>,
 }
 
 impl DesktopEntry {
@@ -163,6 +163,45 @@ pub fn command_exists(command: &str) -> bool {
     })
 }
 
+/// Terminal emulators to try when `$TERMINAL` is not set.
+const TERMINALS: &[&str] = &[
+    "xdg-terminal-exec",
+    "foot",
+    "kitty",
+    "alacritty",
+    "ghostty",
+    "wezterm",
+    "konsole",
+    "gnome-terminal",
+    "xterm",
+];
+
+/// The command to put in front of an argv to run it in a terminal emulator:
+/// `$TERMINAL` (which may contain arguments) or the first known one on `$PATH`.
+pub fn terminal_command() -> Option<Vec<String>> {
+    terminal_command_with(std::env::var("TERMINAL").ok().as_deref(), command_exists)
+}
+
+fn terminal_command_with(
+    preferred: Option<&str>,
+    command_exists: impl Fn(&str) -> bool,
+) -> Option<Vec<String>> {
+    let mut argv = preferred
+        .map(tokenize_exec)
+        .filter(|argv| argv.first().is_some_and(|program| command_exists(program)))
+        .or_else(|| {
+            let found = TERMINALS.iter().find(|program| command_exists(program))?;
+            Some(vec![found.to_string()])
+        })?;
+
+    match argv[0].rsplit('/').next() {
+        Some("xdg-terminal-exec") => {}
+        Some("gnome-terminal") => argv.push("--".to_string()),
+        _ => argv.push("-e".to_string()),
+    }
+    Some(argv)
+}
+
 #[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -217,12 +256,12 @@ pub fn parse_desktop_entry(content: &str) -> DesktopEntry {
         let key = key.trim();
         let value = value.trim();
 
-        entry.values.insert(key.to_string(), value.to_string());
-
         match key {
             "Type" => entry.type_ = Some(value.to_string()),
             "Hidden" => entry.hidden = parse_bool(value),
             "NoDisplay" => entry.no_display = parse_bool(value),
+            "Terminal" => entry.terminal = parse_bool(value),
+            "Path" if !value.is_empty() => entry.working_dir = Some(unescape_string(value)),
             "TryExec" => entry.try_exec = Some(unescape_string(value)),
             "OnlyShowIn" => entry.only_show_in = split_semicolon(value),
             "NotShowIn" => entry.not_show_in = split_semicolon(value),
@@ -233,7 +272,8 @@ pub fn parse_desktop_entry(content: &str) -> DesktopEntry {
             }
             "Exec" => {
                 if entry.exec.is_none() {
-                    entry.exec = Some(value.to_string());
+                    // String escapes are undone first, `Exec` quoting after.
+                    entry.exec = Some(unescape_string(value));
                 }
             }
             _ => {
@@ -594,6 +634,17 @@ mod tests {
     }
 
     #[test]
+    fn exec_undoes_string_escapes_before_quoting() {
+        let entry = entry_with(
+            "[Desktop Entry]\nType=Application\nName=X\nExec=sh -c \"echo \\\\$HOME \\\\\\\\ \\\"q\\\"\"\n",
+        );
+        assert_eq!(
+            exec_to_argv(entry.exec.as_deref().unwrap(), &entry, None).unwrap(),
+            vec!["sh", "-c", "echo $HOME \\ \"q\""]
+        );
+    }
+
+    #[test]
     fn exec_expands_name_icon_and_path() {
         let entry = entry_with(
             "[Desktop Entry]\nType=Application\nName=My App\nExec=cmd %c\nIcon=myicon\n",
@@ -635,6 +686,24 @@ mod tests {
     fn exec_with_only_field_codes_yields_none() {
         let entry = entry_with("[Desktop Entry]\nType=Application\nName=X\nExec=%F\n");
         assert!(exec_to_argv("%F", &entry, None).is_none());
+    }
+
+    #[test]
+    fn terminal_command_prefers_the_environment() {
+        assert_eq!(
+            terminal_command_with(Some("kitty --single-instance"), |_| true).unwrap(),
+            vec!["kitty", "--single-instance", "-e"]
+        );
+        // An uninstalled $TERMINAL falls back to one that exists.
+        assert_eq!(
+            terminal_command_with(Some("gone"), |c| c == "gnome-terminal").unwrap(),
+            vec!["gnome-terminal", "--"]
+        );
+        assert_eq!(
+            terminal_command_with(None, |_| true).unwrap(),
+            vec!["xdg-terminal-exec"]
+        );
+        assert!(terminal_command_with(None, |_| false).is_none());
     }
 
     #[test]
