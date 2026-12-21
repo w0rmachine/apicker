@@ -24,6 +24,8 @@ pub struct DesktopEntry {
     pub hidden: bool,
     /// Raw `NoDisplay=` value parsed as a boolean.
     pub no_display: bool,
+    /// `Terminal=true`: the program must run inside a terminal emulator.
+    pub terminal: bool,
     /// Raw `TryExec=` value, if present.
     pub try_exec: Option<String>,
     /// `OnlyShowIn=` split on `;`, empty when the key is absent.
@@ -164,6 +166,45 @@ pub fn command_exists(command: &str) -> bool {
     })
 }
 
+/// Terminal emulators to try when `$TERMINAL` is not set.
+const TERMINALS: &[&str] = &[
+    "xdg-terminal-exec",
+    "foot",
+    "kitty",
+    "alacritty",
+    "ghostty",
+    "wezterm",
+    "konsole",
+    "gnome-terminal",
+    "xterm",
+];
+
+/// The command to put in front of an argv to run it in a terminal emulator:
+/// `$TERMINAL` (which may contain arguments) or the first known one on `$PATH`.
+pub fn terminal_command() -> Option<Vec<String>> {
+    terminal_command_with(std::env::var("TERMINAL").ok().as_deref(), command_exists)
+}
+
+fn terminal_command_with(
+    preferred: Option<&str>,
+    command_exists: impl Fn(&str) -> bool,
+) -> Option<Vec<String>> {
+    let mut argv = preferred
+        .map(tokenize_exec)
+        .filter(|argv| argv.first().is_some_and(|program| command_exists(program)))
+        .or_else(|| {
+            let found = TERMINALS.iter().find(|program| command_exists(program))?;
+            Some(vec![found.to_string()])
+        })?;
+
+    match argv[0].rsplit('/').next() {
+        Some("xdg-terminal-exec") => {}
+        Some("gnome-terminal") => argv.push("--".to_string()),
+        _ => argv.push("-e".to_string()),
+    }
+    Some(argv)
+}
+
 #[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -224,6 +265,7 @@ pub fn parse_desktop_entry(content: &str) -> DesktopEntry {
             "Type" => entry.type_ = Some(value.to_string()),
             "Hidden" => entry.hidden = parse_bool(value),
             "NoDisplay" => entry.no_display = parse_bool(value),
+            "Terminal" => entry.terminal = parse_bool(value),
             "TryExec" => entry.try_exec = Some(unescape_string(value)),
             "OnlyShowIn" => entry.only_show_in = split_semicolon(value),
             "NotShowIn" => entry.not_show_in = split_semicolon(value),
@@ -648,6 +690,24 @@ mod tests {
     fn exec_with_only_field_codes_yields_none() {
         let entry = entry_with("[Desktop Entry]\nType=Application\nName=X\nExec=%F\n");
         assert!(exec_to_argv("%F", &entry, None).is_none());
+    }
+
+    #[test]
+    fn terminal_command_prefers_the_environment() {
+        assert_eq!(
+            terminal_command_with(Some("kitty --single-instance"), |_| true).unwrap(),
+            vec!["kitty", "--single-instance", "-e"]
+        );
+        // An uninstalled $TERMINAL falls back to one that exists.
+        assert_eq!(
+            terminal_command_with(Some("gone"), |c| c == "gnome-terminal").unwrap(),
+            vec!["gnome-terminal", "--"]
+        );
+        assert_eq!(
+            terminal_command_with(None, |_| true).unwrap(),
+            vec!["xdg-terminal-exec"]
+        );
+        assert!(terminal_command_with(None, |_| false).is_none());
     }
 
     #[test]

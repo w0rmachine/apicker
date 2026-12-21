@@ -90,6 +90,7 @@ impl TestEnv {
             .env("XDG_CACHE_HOME", &self.cache_home)
             .env("XDG_DATA_HOME", &self.data_home)
             .env("XDG_DATA_DIRS", &self.system_data)
+            .env_remove("TERMINAL")
             .env(
                 "PATH",
                 format!(
@@ -626,4 +627,33 @@ fn a_reader_that_went_away_is_not_a_crash() {
         .unwrap();
     assert_success(&out);
     assert!(out.stderr.is_empty(), "{out:?}");
+}
+
+#[test]
+fn terminal_apps_are_started_in_a_terminal() {
+    let env = TestEnv::new("terminal");
+    let marker = env.root.join("terminal-marker");
+    // `xdg-terminal-exec` comes first when $TERMINAL cannot be found.
+    env.executable(
+        "xdg-terminal-exec",
+        &format!(
+            "#!/bin/sh\necho \"$@\" > '{0}.tmp'; mv '{0}.tmp' '{0}'\n",
+            marker.display()
+        ),
+    );
+    env.desktop(
+        &env.data_home,
+        "top.desktop",
+        "[Desktop Entry]\nType=Application\nName=Top\nExec=top -d 1\nTerminal=true\n",
+    );
+
+    let item = env.data_home.join("applications/top.desktop");
+    assert_success(&env.run(&[
+        "execute",
+        "--source",
+        "desktop",
+        "--item",
+        item.to_str().unwrap(),
+    ]));
+    assert_eq!(wait_for(&marker), "top -d 1\n");
 }

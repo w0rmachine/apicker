@@ -353,12 +353,18 @@ fn launch_desktop_entry(desktop_path: &str) -> Result<(), String> {
     let path = Path::new(desktop_path);
     let entry = desktop::load_entry(path)
         .map_err(|e| format!("Failed to read desktop entry '{desktop_path}': {e}"))?;
-    let argv = desktop_spec::exec_to_argv(
+    let mut argv = desktop_spec::exec_to_argv(
         entry.exec.as_deref().unwrap_or_default(),
         &entry,
         Some(path),
     )
     .ok_or_else(|| format!("Desktop entry '{desktop_path}' has no runnable Exec command."))?;
+    if entry.terminal {
+        let mut in_terminal = desktop_spec::terminal_command()
+            .ok_or_else(|| format!("'{}' needs a terminal emulator; set $TERMINAL.", entry.name))?;
+        in_terminal.append(&mut argv);
+        argv = in_terminal;
+    }
 
     let (program, args) = argv.split_first().expect("argv is non-empty");
     let mut command = std::process::Command::new(program);

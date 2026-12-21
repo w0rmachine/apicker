@@ -38,6 +38,9 @@ Specification rather than scanning blindly:
   file path, `%i` expands to `--icon <name>`, `%%` is a literal `%`). Launches
   are spawned directly, **never through `sh -c`**, so `Exec` values cannot
   inject shell commands.
+* **Terminal programs:** `Terminal=true` entries (`btop`, `nvim`, ...) open in
+  `$TERMINAL`, which may include arguments, or else in the first known terminal
+  emulator found on `$PATH`.
 
 If an entry is genuinely mislabeled upstream, add it to `desktop_exclude` in
 `~/.config/apicker/config.toml` as an escape hatch:
