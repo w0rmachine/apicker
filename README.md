@@ -153,8 +153,9 @@ or `.env` become findable:
 apicker search --source files --root ~ --hidden --query env
 ```
 
-The flag also applies to `apicker rebuild-cache --hidden`; a cache built with hidden
-files is not reused for a normal search and vice-versa.
+The flag also applies to `apicker rebuild-cache --hidden`. Every combination of root,
+ignore list and `--hidden` has its own cache, so pass `rebuild-cache` the same options
+as the search it is for. Caches that are not refreshed for 30 days are deleted.
 
 ### Calling `execute`
 

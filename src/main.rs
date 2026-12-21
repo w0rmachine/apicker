@@ -7,8 +7,7 @@ use crate::mru::MruCache;
 use crate::provider::{
     desktop::{self, DesktopProvider},
     desktop_spec,
-    files::rebuild_cache,
-    files::FilesProvider,
+    files::{rebuild_cache, FilesProvider, Scope},
     Provider,
 };
 
@@ -667,7 +666,12 @@ fn main() {
             let final_ignores = resolve_ignores(&config, no_default_ignores);
             let include_hidden = hidden || config.include_hidden;
             println!("Scanning directory {:?} to rebuild cache...", root_dir);
-            match rebuild_cache(&root_dir, &final_ignores, include_hidden) {
+            let scope = Scope {
+                root: &root_dir,
+                ignore_dirs: &final_ignores,
+                include_hidden,
+            };
+            match rebuild_cache(&scope) {
                 Ok(count) => println!("Cache rebuilt successfully with {count} items."),
                 Err(e) => {
                     eprintln!("Failed to rebuild cache: {}", e);

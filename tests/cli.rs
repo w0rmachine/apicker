@@ -122,7 +122,17 @@ impl TestEnv {
     }
 
     fn cache_file(&self) -> PathBuf {
-        self.cache_home.join("apicker/paths.txt")
+        let mut files = self.cache_files();
+        assert_eq!(files.len(), 1, "{files:?}");
+        files.remove(0)
+    }
+
+    fn cache_files(&self) -> Vec<PathBuf> {
+        fs::read_dir(self.cache_home.join("apicker"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "txt"))
+            .collect()
     }
 
     fn mru_file(&self) -> PathBuf {
@@ -736,4 +746,46 @@ fn files_are_found_when_the_cache_cannot_be_written() {
 
     let json = env.search(&["--source", "files", "--query", "note"]);
     assert_eq!(json.as_array().unwrap().len(), 1, "{json}");
+}
+
+#[test]
+fn searching_another_root_keeps_the_first_cache() {
+    let env = TestEnv::new("two-roots");
+    let (one, two) = (env.root.join("one"), env.root.join("two"));
+    env.write(one.join("note-one"), b"");
+    env.write(two.join("note-two"), b"");
+    let search = |root: &Path| {
+        let root = root.to_str().unwrap();
+        let json = env.search(&["--source", "files", "--root", root, "--query", "note"]);
+        assert_eq!(json.as_array().unwrap().len(), 1, "{json}");
+        json[0]["text"].as_str().unwrap().to_string()
+    };
+
+    assert_eq!(search(&one), "note-one");
+    let first = env.cache_file();
+    let built = fs::metadata(&first).unwrap().modified().unwrap();
+    assert_eq!(search(&two), "note-two");
+    assert_eq!(search(&one), "note-one");
+
+    assert_eq!(env.cache_files().len(), 2);
+    assert_eq!(fs::metadata(&first).unwrap().modified().unwrap(), built);
+}
+
+#[test]
+fn leftovers_of_killed_rebuilds_are_removed() {
+    let env = TestEnv::new("leftovers");
+    let old = env.cache_home.join("apicker/paths.txt.1.2.tmp");
+    let recent = env.cache_home.join("apicker/paths.txt.3.4.tmp");
+    env.write(old.clone(), b"");
+    env.write(recent.clone(), b"");
+    let two_hours_ago = std::time::SystemTime::now() - Duration::from_secs(7200);
+    let file = fs::File::options().write(true).open(&old).unwrap();
+    file.set_modified(two_hours_ago).unwrap();
+
+    assert_success(&env.rebuild(&env.home));
+    assert!(!old.exists());
+    assert!(
+        recent.exists(),
+        "may belong to a rebuild that is still running"
+    );
 }

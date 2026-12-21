@@ -5,10 +5,11 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 use rayon::prelude::*;
@@ -30,6 +31,25 @@ pub struct FilesProvider<'a> {
     pub include_hidden: bool,
 }
 
+/// What an index covers. Each distinct scope is cached in its own files, so a
+/// one-off `--root` search does not throw away the main index, and concurrent
+/// searches cannot mix up each other's results.
+pub struct Scope<'a> {
+    pub root: &'a Path,
+    pub ignore_dirs: &'a [String],
+    pub include_hidden: bool,
+}
+
+impl Scope<'_> {
+    fn cache_file(&self, extension: &str) -> PathBuf {
+        let mut hasher = DefaultHasher::new();
+        self.root.hash(&mut hasher);
+        normalized_ignore_dirs(self.ignore_dirs).hash(&mut hasher);
+        self.include_hidden.hash(&mut hasher);
+        get_cache_dir().join(format!("paths-{:016x}.{extension}", hasher.finish()))
+    }
+}
+
 #[derive(Clone)]
 struct CacheEntry {
     path: String,
@@ -48,13 +68,19 @@ struct CacheMetadata {
 
 impl<'a> Provider for FilesProvider<'a> {
     fn fetch(&self, query: &str, mru: &MruCache, matcher: &SkimMatcherV2) -> Vec<PickerItem> {
-        match load_entries(
-            self.root_dir,
-            self.ignore_dirs,
-            self.include_hidden,
-            self.cache_ttl_seconds,
-            self.use_cache,
-        ) {
+        let default_root = default_cache_root();
+        let scope = Scope {
+            root: self.root_dir.unwrap_or(&default_root),
+            ignore_dirs: self.ignore_dirs,
+            include_hidden: self.include_hidden,
+        };
+        let entries = if self.use_cache {
+            load_cache(&scope, self.cache_ttl_seconds)
+        } else {
+            scan_entries(&scope)
+        };
+
+        match entries {
             Ok(entries) => {
                 let is_empty_query = query.is_empty();
 
@@ -119,87 +145,76 @@ fn get_cache_dir() -> PathBuf {
         .join("apicker")
 }
 
-pub fn get_cache_file() -> PathBuf {
-    get_cache_dir().join("paths.txt")
-}
-
-fn get_cache_meta_file() -> PathBuf {
-    get_cache_dir().join("paths.json")
-}
-
-/// Scan `root_dir`, store the result and return the number of entries.
-pub fn rebuild_cache(
-    root_dir: &Path,
-    ignore_dirs: &[String],
-    include_hidden: bool,
-) -> io::Result<usize> {
-    let entries = scan_entries(root_dir, ignore_dirs, include_hidden)?;
-    store_cache(&entries, root_dir, ignore_dirs, include_hidden)?;
+/// Scan `scope`, store the result and return the number of entries.
+pub fn rebuild_cache(scope: &Scope) -> io::Result<usize> {
+    let entries = scan_entries(scope)?;
+    store_cache(&entries, scope)?;
     Ok(entries.len())
 }
 
-fn store_cache(
-    entries: &[CacheEntry],
-    root_dir: &Path,
-    ignore_dirs: &[String],
-    include_hidden: bool,
-) -> io::Result<()> {
+fn store_cache(entries: &[CacheEntry], scope: &Scope) -> io::Result<()> {
     let cache_dir = get_cache_dir();
     fs::create_dir_all(&cache_dir)?;
-    let cache_file_path = get_cache_file();
-    let cache_file_tmp = temporary_path_for(&cache_file_path);
-    let mut file = BufWriter::new(File::create(&cache_file_tmp)?);
+    remove_abandoned_files(&cache_dir);
 
-    for entry in entries {
-        let type_flag = if entry.is_dir { 'D' } else { 'F' };
-        writeln!(file, "{}\t{}", entry.path, type_flag)?;
-    }
-    file.flush()?;
-    fs::rename(cache_file_tmp, cache_file_path)?;
-
-    write_cache_metadata(root_dir, ignore_dirs, include_hidden)
+    replace_file(&scope.cache_file("txt"), |file| {
+        for entry in entries {
+            let type_flag = if entry.is_dir { 'D' } else { 'F' };
+            writeln!(file, "{}\t{}", entry.path, type_flag)?;
+        }
+        Ok(())
+    })?;
+    write_cache_metadata(scope)
 }
 
-fn load_entries(
-    root_dir: Option<&Path>,
-    ignore_dirs: &[String],
-    include_hidden: bool,
-    cache_ttl_seconds: Option<u64>,
-    use_cache: bool,
-) -> io::Result<Vec<CacheEntry>> {
-    let root_dir = root_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(default_cache_root);
+/// Delete partial files left by killed rebuilds, and caches nobody refreshes.
+fn remove_abandoned_files(cache_dir: &Path) {
+    const PARTIAL_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+    const CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-    if !use_cache {
-        return scan_entries(&root_dir, ignore_dirs, include_hidden);
+    let Ok(files) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    for file in files.flatten() {
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        let max_age = if !name.starts_with("paths") {
+            continue;
+        } else if name.ends_with(".tmp") {
+            PARTIAL_MAX_AGE
+        } else if name.ends_with(".txt") || name.ends_with(".json") {
+            CACHE_MAX_AGE
+        } else {
+            continue;
+        };
+        let age = file
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok());
+        if age.is_some_and(|age| age > max_age) {
+            let _ = fs::remove_file(file.path());
+        }
     }
-
-    load_cache(&root_dir, ignore_dirs, include_hidden, cache_ttl_seconds)
 }
 
-fn load_cache(
-    root_dir: &Path,
-    ignore_dirs: &[String],
-    include_hidden: bool,
-    cache_ttl_seconds: Option<u64>,
-) -> io::Result<Vec<CacheEntry>> {
-    if !should_rebuild_cache(root_dir, ignore_dirs, include_hidden, cache_ttl_seconds) {
-        match load_cache_from_file(&get_cache_file()) {
+fn load_cache(scope: &Scope, cache_ttl_seconds: Option<u64>) -> io::Result<Vec<CacheEntry>> {
+    if !should_rebuild_cache(scope, cache_ttl_seconds) {
+        match load_cache_from_file(&scope.cache_file("txt")) {
             Ok(entries) => return Ok(entries),
             Err(err) => eprintln!("Cache read failed, rebuilding: {}", err),
         }
     }
 
-    let entries = scan_entries(root_dir, ignore_dirs, include_hidden)?;
+    let entries = scan_entries(scope)?;
     // A full disk or read-only cache directory should not break the search.
-    if let Err(err) = store_cache(&entries, root_dir, ignore_dirs, include_hidden) {
+    if let Err(err) = store_cache(&entries, scope) {
         eprintln!("Failed to save the file cache: {err}");
     }
     Ok(entries)
 }
 
-/// Collect the entries under `root_dir` into a flat index.
+/// Collect the entries under the scope's root into a flat index.
 ///
 /// `ignore_dirs` is always honored; dotfiles are skipped unless
 /// `include_hidden` is set. The root itself is never filtered, so an explicit
@@ -207,16 +222,12 @@ fn load_cache(
 ///
 /// Unreadable directories further down are skipped, but an unreadable root is
 /// an error rather than an empty index.
-fn scan_entries(
-    root_dir: &Path,
-    ignore_dirs: &[String],
-    include_hidden: bool,
-) -> io::Result<Vec<CacheEntry>> {
-    if fs::metadata(root_dir)?.is_dir() {
-        fs::read_dir(root_dir)?;
+fn scan_entries(scope: &Scope) -> io::Result<Vec<CacheEntry>> {
+    if fs::metadata(scope.root)?.is_dir() {
+        fs::read_dir(scope.root)?;
     }
 
-    Ok(WalkDir::new(root_dir)
+    Ok(WalkDir::new(scope.root)
         .into_iter()
         .filter_entry(|e| {
             // The root itself is always scanned, so an explicit hidden root works.
@@ -224,13 +235,14 @@ fn scan_entries(
                 return true;
             }
             let file_name = e.file_name().to_string_lossy();
-            if !include_hidden && file_name.starts_with('.') {
+            if !scope.include_hidden && file_name.starts_with('.') {
                 return false;
             }
             // Links count too, since they usually stand in for a directory.
             // Regular files that share a name (a `build` script) are kept.
             e.file_type().is_file()
-                || !ignore_dirs
+                || !scope
+                    .ignore_dirs
                     .iter()
                     .any(|ignore| is_ignored_by(ignore, &file_name, e.path()))
         })
@@ -276,17 +288,8 @@ fn load_cache_from_file(path: &Path) -> io::Result<Vec<CacheEntry>> {
     Ok(entries)
 }
 
-fn should_rebuild_cache(
-    root_dir: &Path,
-    ignore_dirs: &[String],
-    include_hidden: bool,
-    cache_ttl_seconds: Option<u64>,
-) -> bool {
-    if !get_cache_file().exists() {
-        return true;
-    }
-
-    let metadata = match read_cache_metadata() {
+fn should_rebuild_cache(scope: &Scope, cache_ttl_seconds: Option<u64>) -> bool {
+    let metadata = match read_cache_metadata(scope) {
         Ok(metadata) => metadata,
         Err(_) => return true,
     };
@@ -295,19 +298,19 @@ fn should_rebuild_cache(
         return true;
     }
 
-    if metadata.root != root_dir.to_string_lossy() {
+    if metadata.root != scope.root.to_string_lossy() {
         return true;
     }
 
-    if metadata.ignore_dirs != normalized_ignore_dirs(ignore_dirs) {
+    if metadata.ignore_dirs != normalized_ignore_dirs(scope.ignore_dirs) {
         return true;
     }
 
-    if metadata.include_hidden != include_hidden {
+    if metadata.include_hidden != scope.include_hidden {
         return true;
     }
 
-    if metadata.root_modified != modified_seconds(root_dir) {
+    if metadata.root_modified != modified_seconds(scope.root) {
         return true;
     }
 
@@ -315,30 +318,43 @@ fn should_rebuild_cache(
     ttl > 0 && now_seconds().saturating_sub(metadata.built_at) >= ttl
 }
 
-fn read_cache_metadata() -> io::Result<CacheMetadata> {
-    let content = fs::read_to_string(get_cache_meta_file())?;
+fn read_cache_metadata(scope: &Scope) -> io::Result<CacheMetadata> {
+    let content = fs::read_to_string(scope.cache_file("json"))?;
     serde_json::from_str(&content).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-fn write_cache_metadata(
-    root_dir: &Path,
-    ignore_dirs: &[String],
-    include_hidden: bool,
-) -> io::Result<()> {
+fn write_cache_metadata(scope: &Scope) -> io::Result<()> {
     let metadata = CacheMetadata {
         version: CACHE_FORMAT_VERSION,
-        root: root_dir.to_string_lossy().into_owned(),
-        ignore_dirs: normalized_ignore_dirs(ignore_dirs),
-        include_hidden,
-        root_modified: modified_seconds(root_dir),
+        root: scope.root.to_string_lossy().into_owned(),
+        ignore_dirs: normalized_ignore_dirs(scope.ignore_dirs),
+        include_hidden: scope.include_hidden,
+        root_modified: modified_seconds(scope.root),
         built_at: now_seconds(),
     };
 
-    let metadata_path = get_cache_meta_file();
-    let metadata_tmp = temporary_path_for(&metadata_path);
-    let content = serde_json::to_string(&metadata)?;
-    fs::write(&metadata_tmp, content)?;
-    fs::rename(metadata_tmp, metadata_path)
+    replace_file(&scope.cache_file("json"), |file| {
+        serde_json::to_writer(file, &metadata).map_err(io::Error::from)
+    })
+}
+
+/// Write a file under a temporary name and move it into place when complete.
+fn replace_file(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+) -> io::Result<()> {
+    let temporary = temporary_path_for(path);
+    let result = File::create(&temporary)
+        .map(BufWriter::new)
+        .and_then(|mut file| {
+            write(&mut file)?;
+            file.flush()
+        })
+        .and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 fn temporary_path_for(path: &Path) -> PathBuf {
@@ -478,6 +494,15 @@ mod tests {
         dir
     }
 
+    fn scan(root: &Path, ignore_dirs: &[String], include_hidden: bool) -> Vec<CacheEntry> {
+        scan_entries(&Scope {
+            root,
+            ignore_dirs,
+            include_hidden,
+        })
+        .unwrap()
+    }
+
     fn file_names(entries: &[CacheEntry]) -> Vec<String> {
         let mut names: Vec<String> = entries
             .iter()
@@ -494,12 +519,12 @@ mod tests {
         fs::write(dir.join(".hidden.txt"), "").expect("write dotfile");
         fs::create_dir_all(dir.join(".hidden_dir")).expect("create dir");
 
-        let default_names = file_names(&scan_entries(&dir, &[], false).unwrap());
+        let default_names = file_names(&scan(&dir, &[], false));
         assert!(default_names.contains(&"visible.txt".to_string()));
         assert!(!default_names.contains(&".hidden.txt".to_string()));
         assert!(!default_names.contains(&".hidden_dir".to_string()));
 
-        let hidden_names = file_names(&scan_entries(&dir, &[], true).unwrap());
+        let hidden_names = file_names(&scan(&dir, &[], true));
         assert!(hidden_names.contains(&"visible.txt".to_string()));
         assert!(hidden_names.contains(&".hidden.txt".to_string()));
         assert!(hidden_names.contains(&".hidden_dir".to_string()));
@@ -513,7 +538,7 @@ mod tests {
         fs::write(root.join("app/conf.ini"), "").expect("write file");
         fs::write(root.join(".secret"), "").expect("write dotfile");
 
-        let names = file_names(&scan_entries(&root, &[], false).unwrap());
+        let names = file_names(&scan(&root, &[], false));
         assert!(names.contains(&"conf.ini".to_string()), "{names:?}");
         assert!(!names.contains(&".secret".to_string()), "{names:?}");
     }
@@ -524,7 +549,7 @@ mod tests {
         fs::create_dir_all(dir.join(".cache")).expect("create dir");
         fs::write(dir.join(".cache").join("junk"), "").expect("write");
 
-        let names = file_names(&scan_entries(&dir, &[".cache".to_string()], true).unwrap());
+        let names = file_names(&scan(&dir, &[".cache".to_string()], true));
         assert!(
             !names.iter().any(|name| name == ".cache"),
             "ignore_dirs must win even with include_hidden: {:?}",
@@ -538,7 +563,7 @@ mod tests {
         fs::create_dir_all(dir.join("sub/build")).expect("create dir");
         fs::write(dir.join("build"), "").expect("write");
 
-        let entries = scan_entries(&dir, &["build".to_string()], false).unwrap();
+        let entries = scan(&dir, &["build".to_string()], false);
         assert_eq!(
             file_names(&entries)
                 .iter()
@@ -555,8 +580,7 @@ mod tests {
         fs::create_dir_all(dir.join("home/dev")).expect("create dir");
 
         let ignore = dir.join("dev").to_string_lossy().into_owned();
-        let paths: Vec<String> = scan_entries(&dir, &[ignore], false)
-            .unwrap()
+        let paths: Vec<String> = scan(&dir, &[ignore], false)
             .into_iter()
             .map(|entry| entry.path)
             .collect();
