@@ -11,7 +11,6 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use walkdir::WalkDir;
 
 use rayon::prelude::*;
 
@@ -319,36 +318,77 @@ fn load_cache(
 ///
 /// Unreadable directories further down are skipped, but an unreadable root is
 /// an error rather than an empty index.
+///
+/// Directories are read in parallel, one level of the tree at a time.
 fn scan_entries(scope: &Scope) -> io::Result<Vec<CacheEntry>> {
-    if fs::metadata(scope.root)?.is_dir() {
-        fs::read_dir(scope.root)?;
+    let is_dir = fs::metadata(scope.root)?.is_dir();
+    let mut entries = vec![CacheEntry {
+        path: scope.root.to_string_lossy().into_owned(),
+        is_dir,
+    }];
+    if !is_dir {
+        return Ok(entries);
     }
 
-    Ok(WalkDir::new(scope.root)
-        .into_iter()
-        .filter_entry(|e| {
-            // The root itself is always scanned, so an explicit hidden root works.
-            if e.depth() == 0 {
-                return true;
-            }
-            let file_name = e.file_name().to_string_lossy();
-            if !scope.include_hidden && file_name.starts_with('.') {
-                return false;
-            }
-            // Links count too, since they usually stand in for a directory.
-            // Regular files that share a name (a `build` script) are kept.
-            e.file_type().is_file()
-                || !scope
-                    .ignore_dirs
-                    .iter()
-                    .any(|ignore| is_ignored_by(ignore, &file_name, e.path()))
-        })
-        .filter_map(|entry| entry.ok())
-        .map(|entry| CacheEntry {
-            path: entry.path().to_string_lossy().into_owned(),
-            is_dir: entry.file_type().is_dir(),
-        })
-        .collect())
+    let root = scan_directory(scope.root, fs::read_dir(scope.root)?, scope);
+    let mut level = vec![root];
+    while !level.is_empty() {
+        let mut directories = Vec::new();
+        for mut scanned in level {
+            entries.append(&mut scanned.entries);
+            directories.append(&mut scanned.directories);
+        }
+        level = directories
+            .par_iter()
+            .filter_map(|dir| Some(scan_directory(dir, fs::read_dir(dir).ok()?, scope)))
+            .collect();
+    }
+    Ok(entries)
+}
+
+struct ScannedDirectory {
+    entries: Vec<CacheEntry>,
+    /// The directories among `entries`, which are still to be scanned.
+    directories: Vec<PathBuf>,
+}
+
+fn scan_directory(dir: &Path, contents: fs::ReadDir, scope: &Scope) -> ScannedDirectory {
+    let mut scanned = ScannedDirectory {
+        entries: Vec::new(),
+        directories: Vec::new(),
+    };
+    for entry in contents.flatten() {
+        // Does not follow links, so there are no cycles.
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if !scope.include_hidden && file_name.starts_with('.') {
+            continue;
+        }
+
+        let path = dir.join(entry.file_name());
+        // Links count too, since they usually stand in for a directory.
+        // Regular files that share a name (a `build` script) are kept.
+        if !file_type.is_file()
+            && scope
+                .ignore_dirs
+                .iter()
+                .any(|ignore| is_ignored_by(ignore, &file_name, &path))
+        {
+            continue;
+        }
+
+        scanned.entries.push(CacheEntry {
+            path: path.to_string_lossy().into_owned(),
+            is_dir: file_type.is_dir(),
+        });
+        if file_type.is_dir() {
+            scanned.directories.push(path);
+        }
+    }
+    scanned
 }
 
 /// An ignore entry is a directory name, or an absolute path for one place.
@@ -635,6 +675,18 @@ mod tests {
         let names = file_names(&scan(&root, &[], false));
         assert!(names.contains(&"conf.ini".to_string()), "{names:?}");
         assert!(!names.contains(&".secret".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn links_are_listed_but_not_followed() {
+        let dir = fixture_dir();
+        fs::create_dir_all(dir.join("a/b")).expect("create dir");
+        std::os::unix::fs::symlink(&dir, dir.join("a/b/loop")).expect("create link");
+        assert_eq!(scan(&dir, &[], false).len(), 4);
+
+        // A root that is a link is followed, though.
+        let link = dir.join("a/b/loop");
+        assert!(scan(&link, &[], false).len() > 1);
     }
 
     #[test]
