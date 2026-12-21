@@ -611,3 +611,19 @@ fn equally_ranked_results_are_ordered_by_path() {
         .collect();
     assert_eq!(texts, ["note10", "note11", "note12"]);
 }
+
+#[test]
+fn a_reader_that_went_away_is_not_a_crash() {
+    let env = TestEnv::new("broken-pipe");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = Command::new(BIN)
+        .arg("list-scripts")
+        .env("XDG_CONFIG_HOME", &env.config_home)
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert!(out.stderr.is_empty(), "{out:?}");
+}

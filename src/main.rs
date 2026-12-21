@@ -17,7 +17,7 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -440,6 +440,23 @@ fn resolve_ignores(config: &Config, no_default_ignores: bool) -> Vec<String> {
     ignores
 }
 
+/// Print `value` as one line of JSON.
+///
+/// `println!` panics when the reader has gone away, which is routine for a
+/// frontend that cancels a search on the next keystroke.
+fn print_json<T: Serialize + ?Sized>(value: &T) {
+    let result = serde_json::to_string(value)
+        .map_err(std::io::Error::from)
+        .and_then(|json| writeln!(std::io::stdout().lock(), "{json}"));
+    match result {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            eprintln!("Error writing results: {e}");
+            std::process::exit(1);
+        }
+        _ => {}
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     let config = load_config();
@@ -590,10 +607,7 @@ fn main() {
                 results.sort_by(by_rank);
             }
 
-            match serde_json::to_string(&results) {
-                Ok(json) => println!("{}", json),
-                Err(e) => eprintln!("Error serializing search results: {}", e),
-            }
+            print_json(&results);
         }
         Commands::Execute { source, item } => {
             // "files" is a valid search source, so a frontend that passes the
@@ -643,10 +657,7 @@ fn main() {
                 }
             }
         }
-        Commands::ListScripts => match serde_json::to_string(&config.sources) {
-            Ok(json) => println!("{}", json),
-            Err(e) => eprintln!("Error serializing scripts: {}", e),
-        },
+        Commands::ListScripts => print_json(&config.sources),
     }
 }
 
