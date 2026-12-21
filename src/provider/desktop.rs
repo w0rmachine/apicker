@@ -151,7 +151,9 @@ pub fn application_dirs() -> Vec<PathBuf> {
     }
 
     let data_dirs = std::env::var("XDG_DATA_DIRS")
-        .unwrap_or_else(|_| "/usr/local/share:/usr/share".to_string());
+        .ok()
+        .filter(|dirs| !dirs.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
     for dir in data_dirs.split(':') {
         if dir.trim().is_empty() {
             continue;
