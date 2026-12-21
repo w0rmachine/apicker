@@ -396,15 +396,16 @@ fn wildcard_match_units<T: PartialEq + Copy>(pattern: &[T], text: &[T], any: T, 
     let mut star_text_index = 0;
 
     while text_index < text.len() {
-        if pattern_index < pattern.len()
+        // The star goes first, or a `*` in the text would use it up.
+        if pattern_index < pattern.len() && pattern[pattern_index] == star {
+            star_index = Some(pattern_index);
+            pattern_index += 1;
+            star_text_index = text_index;
+        } else if pattern_index < pattern.len()
             && (pattern[pattern_index] == any || pattern[pattern_index] == text[text_index])
         {
             pattern_index += 1;
             text_index += 1;
-        } else if pattern_index < pattern.len() && pattern[pattern_index] == star {
-            star_index = Some(pattern_index);
-            pattern_index += 1;
-            star_text_index = text_index;
         } else if let Some(index) = star_index {
             pattern_index = index + 1;
             star_text_index += 1;
@@ -597,6 +598,7 @@ mod tests {
         assert!(!wildcard_match("*.backup", "database.backup.old"));
         assert!(wildcard_match("caf?.txt", "café.txt"));
         assert!(!wildcard_match("caf??.txt", "café.txt"));
+        assert!(wildcard_match("*.txt", "*a.txt"));
     }
 
     #[test]
