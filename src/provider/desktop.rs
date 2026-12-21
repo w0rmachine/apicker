@@ -7,6 +7,7 @@ use fuzzy_matcher::FuzzyMatcher;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
 
 use crate::MRU_BOOST_FACTOR;
 
@@ -68,14 +69,14 @@ impl DesktopProvider<'_> {
         let mut resolved: HashSet<String> = HashSet::new();
 
         for dir in dirs {
-            let Ok(read_dir) = fs::read_dir(dir) else {
-                continue;
-            };
-
-            // `read_dir` order is unspecified; sort for deterministic output.
-            let mut paths: Vec<PathBuf> = read_dir
+            // Follow links: Nix profiles are trees of symlinks into the store.
+            // Directory order is unspecified; sort for deterministic output.
+            let mut paths: Vec<PathBuf> = WalkDir::new(dir)
+                .follow_links(true)
+                .into_iter()
                 .filter_map(Result::ok)
-                .map(|entry| entry.path())
+                .filter(|entry| !entry.file_type().is_dir())
+                .map(|entry| entry.into_path())
                 .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("desktop"))
                 .collect();
             paths.sort();
@@ -382,6 +383,18 @@ mod tests {
         let mut names: Vec<String> = items.iter().map(|i| i.text.clone()).collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn indexer_descends_into_subdirectories() {
+        let high = fixture_dir().join("applications");
+        let low = fixture_dir().join("applications");
+        let entry = |name| format!("[Desktop Entry]\nType=Application\nName={name}\nExec=true\n");
+        write_desktop(&high.join("kde"), "kate.desktop", &entry("Kate"));
+        // Same desktop-file ID as `kde/kate.desktop`, so it is overridden.
+        write_desktop(&low, "kde-kate.desktop", &entry("SystemKate"));
+
+        assert_eq!(names(&index(&[high, low], &[], &[])), vec!["Kate"]);
     }
 
     #[test]
