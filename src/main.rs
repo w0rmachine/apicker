@@ -311,6 +311,15 @@ fn action_script(template: &str) -> String {
             .chars()
             .next()
             .expect("index is a char boundary");
+
+        // Copy comments verbatim: an apostrophe in one opens no quote.
+        if c == '#' && quote.is_none() && out.chars().next_back().is_none_or(char::is_whitespace) {
+            let end = template[i..].find('\n').map_or(template.len(), |n| i + n);
+            out.push_str(&template[i..end]);
+            i = end;
+            continue;
+        }
+
         out.push(c);
         let mut advance = c.len_utf8();
 
@@ -685,6 +694,14 @@ mod tests {
         assert_eq!(
             action_script("echo 'pre {item} post'"),
             r#"echo 'pre '"$1"' post'"#
+        );
+    }
+
+    #[test]
+    fn action_comments_do_not_affect_quoting() {
+        assert_eq!(
+            action_script("# don't log {item}\necho {item} # it's done\necho a#'{item}'"),
+            "# don't log {item}\necho \"$1\" # it's done\necho a#''\"$1\"''"
         );
     }
 
