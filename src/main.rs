@@ -589,9 +589,9 @@ fn main() {
                 std::process::exit(1);
             }
 
-            let mut mru = MruCache::load();
-            mru.increment(&mru_key);
-            mru.save();
+            if let Err(e) = MruCache::record(&mru_key) {
+                eprintln!("Failed to save usage history: {e}");
+            }
         }
         Commands::RebuildCache {
             root,
