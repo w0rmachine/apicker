@@ -83,7 +83,12 @@ impl TestEnv {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(BIN)
+        self.command(args).output().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(BIN);
+        command
             .args(args)
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", &self.config_home)
@@ -98,9 +103,8 @@ impl TestEnv {
                     self.bin.display(),
                     std::env::var("PATH").unwrap_or_default()
                 ),
-            )
-            .output()
-            .unwrap()
+            );
+        command
     }
 
     fn search(&self, args: &[&str]) -> Value {
@@ -703,4 +707,22 @@ fn a_missing_root_does_not_wipe_the_cache() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("Failed to rebuild cache"));
     assert_eq!(fs::read(env.cache_file()).unwrap(), cache);
+}
+
+#[test]
+fn a_relative_root_is_resolved_against_the_current_directory() {
+    let env = TestEnv::new("relative-root");
+    for name in ["one", "two"] {
+        let dir = env.root.join(name);
+        env.write(dir.join(format!("note-{name}")), b"");
+        let out = env
+            .command(&["search", "--source", "files", "--root", ".", "-q", "note"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_success(&out);
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let expected = dir.canonicalize().unwrap().join(format!("note-{name}"));
+        assert_eq!(json[0]["path"], expected.to_str().unwrap());
+    }
 }

@@ -449,6 +449,13 @@ fn resolve_ignores(config: &Config, no_default_ignores: bool) -> Vec<String> {
     ignores
 }
 
+/// Resolve a `--root` against the current directory, so that results can be
+/// opened from anywhere and the cache knows which directory it describes.
+fn absolute_root(root: PathBuf) -> PathBuf {
+    // Collecting the components drops a trailing slash.
+    std::path::absolute(&root).map_or(root, |path| path.components().collect())
+}
+
 /// Print `value` as one line of JSON.
 ///
 /// `println!` panics when the reader has gone away, which is routine for a
@@ -489,6 +496,7 @@ fn main() {
             let mru = MruCache::load();
             let file_options_requested = root.is_some() || glob.is_some() || no_cache;
             let include_hidden = hidden || config.include_hidden;
+            let root = root.map(absolute_root);
 
             let final_ignores = resolve_ignores(&config, no_default_ignores);
 
@@ -653,6 +661,7 @@ fn main() {
             hidden,
         } => {
             let root_dir = root
+                .map(absolute_root)
                 .or_else(|| config.root_dir.clone())
                 .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
             let final_ignores = resolve_ignores(&config, no_default_ignores);
