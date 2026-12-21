@@ -18,6 +18,7 @@ use fuzzy_matcher::FuzzyMatcher;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -206,9 +207,8 @@ fn load_config() -> Config {
 /// Bounded by `timeout`: a hung script must not block the whole search, because
 /// the QML frontend spawns one `apicker search` per keystroke.
 ///
-/// ponytail: only the direct child is killed, so a backgrounded grandchild is
-/// left running. Killing the process group (setsid) is the upgrade path if a
-/// script ever daemonizes and outlives the picker.
+/// The script runs in its own process group so that a timeout kills everything
+/// it started, not just the `sh` that a pipeline runs under.
 fn run_source_script(script: &str, timeout: Duration) -> std::io::Result<Vec<String>> {
     let start = Instant::now();
 
@@ -218,6 +218,7 @@ fn run_source_script(script: &str, timeout: Duration) -> std::io::Result<Vec<Str
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()?;
 
     // Drain stdout on a helper thread: a chatty script would otherwise block
@@ -234,8 +235,7 @@ fn run_source_script(script: &str, timeout: Duration) -> std::io::Result<Vec<Str
         match child.try_wait()? {
             Some(status) => break status,
             None if start.elapsed() >= timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_group(&mut child);
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!("Script timed out after {:?}", timeout),
@@ -270,6 +270,14 @@ fn run_source_script(script: &str, timeout: Duration) -> std::io::Result<Vec<Str
         .collect();
 
     Ok(items)
+}
+
+/// Kill a child that was spawned with `process_group(0)`, and its descendants.
+fn kill_process_group(child: &mut std::process::Child) {
+    // SAFETY: kill(2) takes no pointers. The child has not been waited for, so
+    // its PID, which is also the group ID, cannot have been reused.
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    let _ = child.wait();
 }
 
 /// Rewrite `{item}` into a positional shell argument, keeping its quote context.
@@ -651,6 +659,18 @@ mod tests {
             "timeout took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn source_script_timeout_kills_the_whole_pipeline() {
+        let marker = std::env::temp_dir().join(format!("apicker-orphan-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let script = format!("(sleep 0.6; touch '{}') | cat", marker.display());
+
+        run_source_script(&script, Duration::from_millis(200))
+            .expect_err("a sleeping script must not succeed");
+        std::thread::sleep(Duration::from_millis(800));
+        assert!(!marker.exists(), "part of the pipeline survived");
     }
 
     #[test]
