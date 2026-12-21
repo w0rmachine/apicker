@@ -1,7 +1,8 @@
 # apicker configuration example
 # Copy this file to ~/.config/apicker/config.toml to customize.
 
-# Rebuild the file cache if it is older than this many seconds.
+# Rebuild the file cache if it is older than this many seconds. This happens in
+# the background: the search that notices still answers from the old cache.
 # Set to 0 to only rebuild on metadata/config/root changes.
 cache_ttl_seconds = 3600
 

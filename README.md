@@ -133,7 +133,9 @@ For exact file-picking patterns, pass a root and glob:
 apicker search --source files --root / --glob '*.backup' --query ''
 ```
 
-By default, file searches use the cached index for speed. Add `--no-cache` when you need a live filesystem scan:
+By default, file searches use the cached index for speed. An outdated index still answers at once
+and is refreshed in the background, so a new file can take one more search to show up.
+Add `--no-cache` when you need a live filesystem scan:
 
 ```sh
 apicker search --source files --root / --glob '*.backup' --no-cache

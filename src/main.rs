@@ -7,7 +7,7 @@ use crate::mru::MruCache;
 use crate::provider::{
     desktop::{self, DesktopProvider},
     desktop_spec,
-    files::{rebuild_cache, FilesProvider, Scope},
+    files::{rebuild_cache, refresh_cache, FilesProvider, Scope},
     Provider,
 };
 
@@ -102,6 +102,10 @@ enum Commands {
         /// Index dotfiles and dot-directories as well
         #[arg(long)]
         hidden: bool,
+
+        /// Do nothing if the cache is up to date
+        #[arg(long)]
+        if_stale: bool,
     },
     /// List available custom source configurations
     ListScripts,
@@ -509,6 +513,7 @@ fn main() {
                 } else if source_name == "files" {
                     let files_provider = FilesProvider {
                         ignore_dirs: &final_ignores,
+                        no_default_ignores,
                         root_dir: root.as_deref().or(config.root_dir.as_deref()),
                         cache_ttl_seconds: config.cache_ttl_seconds,
                         glob: glob.as_deref(),
@@ -592,6 +597,7 @@ fn main() {
                 if !sources_only {
                     let files_provider = FilesProvider {
                         ignore_dirs: &final_ignores,
+                        no_default_ignores,
                         root_dir: root.as_deref().or(config.root_dir.as_deref()),
                         cache_ttl_seconds: config.cache_ttl_seconds,
                         glob: glob.as_deref(),
@@ -658,6 +664,7 @@ fn main() {
             root,
             no_default_ignores,
             hidden,
+            if_stale,
         } => {
             let root_dir = root
                 .map(absolute_root)
@@ -665,12 +672,19 @@ fn main() {
                 .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
             let final_ignores = resolve_ignores(&config, no_default_ignores);
             let include_hidden = hidden || config.include_hidden;
-            println!("Scanning directory {:?} to rebuild cache...", root_dir);
             let scope = Scope {
                 root: &root_dir,
                 ignore_dirs: &final_ignores,
                 include_hidden,
             };
+            if if_stale {
+                if let Err(e) = refresh_cache(&scope, config.cache_ttl_seconds) {
+                    eprintln!("Failed to refresh cache: {}", e);
+                    std::process::exit(1);
+                }
+                return;
+            }
+            println!("Scanning directory {:?} to rebuild cache...", root_dir);
             match rebuild_cache(&scope) {
                 Ok(count) => println!("Cache rebuilt successfully with {count} items."),
                 Err(e) => {

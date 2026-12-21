@@ -803,3 +803,45 @@ fn file_names_with_control_characters_survive_the_cache() {
     assert_eq!(json.as_array().unwrap().len(), 1, "{json}");
     assert_eq!(json[0]["path"], path.to_str().unwrap());
 }
+
+#[test]
+fn an_outdated_cache_answers_at_once_and_is_refreshed_in_the_background() {
+    let env = TestEnv::new("background-refresh");
+    env.write(env.home.join("dir/note-old"), b"");
+    let search = || {
+        let json = env.search(&["--source", "files", "--query", "note"]);
+        json.as_array().unwrap().len()
+    };
+    assert_eq!(search(), 1);
+
+    // A change below the root is only noticed when the cache expires.
+    env.write(env.home.join("dir/note-new"), b"");
+    assert_eq!(search(), 1);
+    let metadata_file = env.cache_file().with_extension("json");
+    let mut metadata: Value = serde_json::from_slice(&fs::read(&metadata_file).unwrap()).unwrap();
+    metadata["built_at"] = 0.into();
+    fs::write(&metadata_file, metadata.to_string()).unwrap();
+
+    // Holding the lock stands in for a refresh that takes a long time.
+    let lock = fs::File::create(env.cache_file().with_extension("lock")).unwrap();
+    lock.lock().unwrap();
+    assert_eq!(search(), 1);
+    drop(lock);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while search() != 2 {
+        assert!(Instant::now() < deadline, "cache was not refreshed");
+        sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_damaged_cache_is_rebuilt() {
+    let env = TestEnv::new("damaged-cache");
+    env.write(env.home.join("note"), b"");
+    let args = ["--source", "files", "--query", "note"];
+    env.search(&args);
+    fs::write(env.cache_file(), b"\xff\xff").unwrap();
+    assert_eq!(env.search(&args).as_array().unwrap().len(), 1);
+    assert!(fs::read_to_string(env.cache_file()).is_ok());
+}

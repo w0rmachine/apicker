@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufWriter, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process;
+use std::process::{self, Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
@@ -19,8 +20,16 @@ use crate::MRU_BOOST_FACTOR;
 const CACHE_FORMAT_VERSION: u32 = 4;
 const DEFAULT_CACHE_TTL_SECONDS: u64 = 60 * 60;
 
+/// How old an index must be before a change to the root directory outdates it.
+/// Programs create and rename files in a home directory all the time, and each
+/// time would otherwise cost a full scan.
+const ROOT_CHANGE_MIN_AGE_SECONDS: u64 = 10;
+
 pub struct FilesProvider<'a> {
     pub ignore_dirs: &'a [String],
+    /// Whether `ignore_dirs` was resolved without the default list. A rebuild
+    /// in another process needs this to arrive at the same list.
+    pub no_default_ignores: bool,
     pub root_dir: Option<&'a Path>,
     pub cache_ttl_seconds: Option<u64>,
     pub glob: Option<&'a str>,
@@ -75,7 +84,7 @@ impl<'a> Provider for FilesProvider<'a> {
             include_hidden: self.include_hidden,
         };
         let entries = if self.use_cache {
-            load_cache(&scope, self.cache_ttl_seconds)
+            load_cache(&scope, self.cache_ttl_seconds, self.no_default_ignores)
         } else {
             scan_entries(&scope)
         };
@@ -146,13 +155,68 @@ fn get_cache_dir() -> PathBuf {
 }
 
 /// Scan `scope`, store the result and return the number of entries.
+///
+/// Rebuilds of the same scope wait for each other.
 pub fn rebuild_cache(scope: &Scope) -> io::Result<usize> {
+    let _lock = lock_scope(scope)?;
+    scan_and_store(scope)
+}
+
+/// Like [`rebuild_cache`], but does nothing if the cache is up to date by the
+/// time it is this process's turn.
+pub fn refresh_cache(scope: &Scope, cache_ttl_seconds: Option<u64>) -> io::Result<()> {
+    let _lock = lock_scope(scope)?;
+    if cache_state(scope, cache_ttl_seconds) != CacheState::Fresh {
+        scan_and_store(scope)?;
+    }
+    Ok(())
+}
+
+fn scan_and_store(scope: &Scope) -> io::Result<usize> {
+    // Taken before the scan, so a change during it triggers another rebuild.
+    let metadata = CacheMetadata::new(scope);
     let entries = scan_entries(scope)?;
-    store_cache(&entries, scope)?;
+    store_cache(&entries, scope, &metadata)?;
     Ok(entries.len())
 }
 
-fn store_cache(entries: &[CacheEntry], scope: &Scope) -> io::Result<()> {
+fn open_scope_lock(scope: &Scope) -> io::Result<File> {
+    fs::create_dir_all(get_cache_dir())?;
+    File::create(scope.cache_file("lock"))
+}
+
+/// Hold the returned file for the duration of a rebuild.
+fn lock_scope(scope: &Scope) -> io::Result<File> {
+    let lock = open_scope_lock(scope)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// Start [`refresh_cache`] in a process of its own.
+///
+/// Frontends kill a search when the next key is pressed, and wait for it to
+/// exit before they show results. A rebuild inside the search would be thrown
+/// away in the first case and delay the results in the second.
+fn spawn_refresh(scope: &Scope, no_default_ignores: bool) -> io::Result<Child> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(["rebuild-cache", "--if-stale", "--root"])
+        .arg(scope.root);
+    if no_default_ignores {
+        command.arg("--no-default-ignores");
+    }
+    if scope.include_hidden {
+        command.arg("--hidden");
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+}
+
+fn store_cache(entries: &[CacheEntry], scope: &Scope, metadata: &CacheMetadata) -> io::Result<()> {
     let cache_dir = get_cache_dir();
     fs::create_dir_all(&cache_dir)?;
     remove_abandoned_files(&cache_dir);
@@ -164,7 +228,9 @@ fn store_cache(entries: &[CacheEntry], scope: &Scope) -> io::Result<()> {
         }
         Ok(())
     })?;
-    write_cache_metadata(scope)
+    replace_file(&scope.cache_file("json"), |file| {
+        serde_json::to_writer(file, metadata).map_err(io::Error::from)
+    })
 }
 
 /// Delete partial files left by killed rebuilds, and caches nobody refreshes.
@@ -198,20 +264,51 @@ fn remove_abandoned_files(cache_dir: &Path) {
     }
 }
 
-fn load_cache(scope: &Scope, cache_ttl_seconds: Option<u64>) -> io::Result<Vec<CacheEntry>> {
-    if !should_rebuild_cache(scope, cache_ttl_seconds) {
+/// Load the index of `scope`, or build it if there is none.
+///
+/// An outdated index is returned as it is and refreshed in the background.
+fn load_cache(
+    scope: &Scope,
+    cache_ttl_seconds: Option<u64>,
+    no_default_ignores: bool,
+) -> io::Result<Vec<CacheEntry>> {
+    fs::metadata(scope.root)?;
+
+    let state = cache_state(scope, cache_ttl_seconds);
+    if state != CacheState::Missing {
         match load_cache_from_file(&scope.cache_file("txt")) {
-            Ok(entries) => return Ok(entries),
-            Err(err) => eprintln!("Cache read failed, rebuilding: {}", err),
+            Ok(entries) => {
+                // If the lock is taken, a refresh is already running.
+                let idle = || open_scope_lock(scope).is_ok_and(|lock| lock.try_lock().is_ok());
+                if state == CacheState::Stale && idle() {
+                    if let Err(err) = spawn_refresh(scope, no_default_ignores) {
+                        eprintln!("Failed to refresh the file cache: {err}");
+                    }
+                }
+                return Ok(entries);
+            }
+            Err(err) => {
+                eprintln!("Cache read failed, rebuilding: {}", err);
+                // The metadata no longer describes anything.
+                let _ = fs::remove_file(scope.cache_file("json"));
+            }
         }
     }
 
-    let entries = scan_entries(scope)?;
-    // A full disk or read-only cache directory should not break the search.
-    if let Err(err) = store_cache(&entries, scope) {
-        eprintln!("Failed to save the file cache: {err}");
+    // Even the first build survives this process being killed; the next search
+    // then waits for the same build instead of starting over.
+    let built = spawn_refresh(scope, no_default_ignores)
+        .and_then(|mut child| child.wait())
+        .is_ok_and(|status| status.success());
+    if built {
+        if let Ok(entries) = load_cache_from_file(&scope.cache_file("txt")) {
+            return Ok(entries);
+        }
     }
-    Ok(entries)
+
+    // A full disk or read-only cache directory should not break the search.
+    eprintln!("Failed to build the file cache, scanning directly");
+    scan_entries(scope)
 }
 
 /// Collect the entries under the scope's root into a flat index.
@@ -282,34 +379,39 @@ fn load_cache_from_file(path: &Path) -> io::Result<Vec<CacheEntry>> {
         .collect())
 }
 
-fn should_rebuild_cache(scope: &Scope, cache_ttl_seconds: Option<u64>) -> bool {
-    let metadata = match read_cache_metadata(scope) {
-        Ok(metadata) => metadata,
-        Err(_) => return true,
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum CacheState {
+    Fresh,
+    /// Describes the right scope, but may be out of date.
+    Stale,
+    /// Absent, unreadable or from another version.
+    Missing,
+}
+
+fn cache_state(scope: &Scope, cache_ttl_seconds: Option<u64>) -> CacheState {
+    let Ok(metadata) = read_cache_metadata(scope) else {
+        return CacheState::Missing;
     };
 
-    if metadata.version != CACHE_FORMAT_VERSION {
-        return true;
+    if metadata.version != CACHE_FORMAT_VERSION
+        || metadata.root != scope.root.to_string_lossy()
+        || metadata.ignore_dirs != normalized_ignore_dirs(scope.ignore_dirs)
+        || metadata.include_hidden != scope.include_hidden
+    {
+        return CacheState::Missing;
     }
 
-    if metadata.root != scope.root.to_string_lossy() {
-        return true;
-    }
-
-    if metadata.ignore_dirs != normalized_ignore_dirs(scope.ignore_dirs) {
-        return true;
-    }
-
-    if metadata.include_hidden != scope.include_hidden {
-        return true;
-    }
-
-    if metadata.root_modified != modified_seconds(scope.root) {
-        return true;
-    }
-
+    let age = now_seconds().saturating_sub(metadata.built_at);
     let ttl = cache_ttl_seconds.unwrap_or(DEFAULT_CACHE_TTL_SECONDS);
-    ttl > 0 && now_seconds().saturating_sub(metadata.built_at) >= ttl
+    let expired = ttl > 0 && age >= ttl;
+    let root_changed = metadata.root_modified != modified_seconds(scope.root)
+        && age >= ROOT_CHANGE_MIN_AGE_SECONDS;
+
+    if expired || root_changed {
+        CacheState::Stale
+    } else {
+        CacheState::Fresh
+    }
 }
 
 fn read_cache_metadata(scope: &Scope) -> io::Result<CacheMetadata> {
@@ -317,19 +419,17 @@ fn read_cache_metadata(scope: &Scope) -> io::Result<CacheMetadata> {
     serde_json::from_str(&content).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-fn write_cache_metadata(scope: &Scope) -> io::Result<()> {
-    let metadata = CacheMetadata {
-        version: CACHE_FORMAT_VERSION,
-        root: scope.root.to_string_lossy().into_owned(),
-        ignore_dirs: normalized_ignore_dirs(scope.ignore_dirs),
-        include_hidden: scope.include_hidden,
-        root_modified: modified_seconds(scope.root),
-        built_at: now_seconds(),
-    };
-
-    replace_file(&scope.cache_file("json"), |file| {
-        serde_json::to_writer(file, &metadata).map_err(io::Error::from)
-    })
+impl CacheMetadata {
+    fn new(scope: &Scope) -> Self {
+        Self {
+            version: CACHE_FORMAT_VERSION,
+            root: scope.root.to_string_lossy().into_owned(),
+            ignore_dirs: normalized_ignore_dirs(scope.ignore_dirs),
+            include_hidden: scope.include_hidden,
+            root_modified: modified_seconds(scope.root),
+            built_at: now_seconds(),
+        }
+    }
 }
 
 /// Write a file under a temporary name and move it into place when complete.
@@ -594,6 +694,7 @@ mod tests {
 
         let recent_only = FilesProvider {
             ignore_dirs: &no_ignores,
+            no_default_ignores: false,
             root_dir: Some(&dir),
             cache_ttl_seconds: None,
             glob: None,
