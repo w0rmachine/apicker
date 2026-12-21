@@ -95,6 +95,11 @@ impl<'a> Provider for FilesProvider<'a> {
                 entries
                     .into_par_iter()
                     .filter_map(|entry| {
+                        // Also rules out the file name, which is part of the path.
+                        if !may_match(&entry.path, query) {
+                            return None;
+                        }
+
                         let path = Path::new(&entry.path);
                         if !matches_glob_filter(path, self.glob) {
                             return None;
@@ -118,7 +123,10 @@ impl<'a> Provider for FilesProvider<'a> {
                                 return None;
                             }
                             (boost, file_name.to_string())
-                        } else if let Some(s) = matcher.fuzzy_match(file_name, query) {
+                        } else if let Some(s) = may_match(file_name, query)
+                            .then(|| matcher.fuzzy_match(file_name, query))
+                            .flatten()
+                        {
                             (s + boost, file_name.to_string())
                         } else {
                             let s = matcher.fuzzy_match(&entry.path, query)?;
@@ -534,6 +542,19 @@ fn system_time_seconds(time: SystemTime) -> Option<u64> {
         .map(|duration| duration.as_secs())
 }
 
+/// Cheaply rule out texts that `query` cannot fuzzy-match, because its
+/// characters do not all occur in order. The matcher does the same check, but
+/// copies the text first, and most paths fail it.
+fn may_match(text: &str, query: &str) -> bool {
+    if !query.is_ascii() {
+        return true;
+    }
+    let mut text = text.bytes();
+    query
+        .bytes()
+        .all(|q| text.any(|t| t.eq_ignore_ascii_case(&q)))
+}
+
 fn matches_glob_filter(path: &Path, pattern: Option<&str>) -> bool {
     let Some(pattern) = pattern else {
         return true;
@@ -780,6 +801,20 @@ mod tests {
         );
         assert!(names[0].ends_with("a.txt"));
         assert!(names[1].ends_with("b.txt"));
+    }
+
+    #[test]
+    fn may_match_never_rejects_a_match() {
+        let matcher = SkimMatcherV2::default().ignore_case();
+        let texts = ["/home/Übung/Main.rs", "/a/b c.TXT", "", "ab"];
+        for text in texts {
+            for query in ["", "main", "MRS", "ü", "bung", "b t", "ba", "abc"] {
+                if matcher.fuzzy_match(text, query).is_some() {
+                    assert!(may_match(text, query), "{text:?} {query:?}");
+                }
+            }
+        }
+        assert!(!may_match("ab", "ba"));
     }
 
     #[test]
