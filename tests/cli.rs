@@ -726,3 +726,14 @@ fn a_relative_root_is_resolved_against_the_current_directory() {
         assert_eq!(json[0]["path"], expected.to_str().unwrap());
     }
 }
+
+#[test]
+fn files_are_found_when_the_cache_cannot_be_written() {
+    let env = TestEnv::new("no-cache-dir");
+    env.write(env.home.join("note.txt"), b"");
+    // A file where the cache directory should be; works as root, too.
+    fs::write(env.cache_home.join("apicker"), "").unwrap();
+
+    let json = env.search(&["--source", "files", "--query", "note"]);
+    assert_eq!(json.as_array().unwrap().len(), 1, "{json}");
+}

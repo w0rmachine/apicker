@@ -192,7 +192,10 @@ fn load_cache(
     }
 
     let entries = scan_entries(root_dir, ignore_dirs, include_hidden)?;
-    store_cache(&entries, root_dir, ignore_dirs, include_hidden)?;
+    // A full disk or read-only cache directory should not break the search.
+    if let Err(err) = store_cache(&entries, root_dir, ignore_dirs, include_hidden) {
+        eprintln!("Failed to save the file cache: {err}");
+    }
     Ok(entries)
 }
 
