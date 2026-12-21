@@ -544,6 +544,9 @@ fn main() {
             }
         }
         Commands::Execute { source, item } => {
+            // "files" is a valid search source, so a frontend that passes the
+            // source back must get the default open action.
+            let source = source.filter(|name| name != "files");
             // Desktop entries are scored against their resolved argv (see
             // `desktop::build_item`), so the MRU write must use the same key
             // instead of the desktop-file path.

@@ -493,3 +493,26 @@ fn empty_query_lists_sources_and_apps() {
     );
     assert!(all.iter().any(|item| item["text"] == "Test App"), "{all:?}");
 }
+
+/// Install a fake `xdg-open` that records its argument in the returned file.
+fn fake_xdg_open(env: &TestEnv) -> PathBuf {
+    let marker = env.root.join("xdg-marker");
+    env.executable(
+        "xdg-open",
+        &format!(
+            "#!/bin/sh\nprintf '%s' \"$1\" > '{0}.tmp'; mv '{0}.tmp' '{0}'\n",
+            marker.display()
+        ),
+    );
+    marker
+}
+
+#[test]
+fn execute_with_the_files_source_opens_the_item() {
+    let env = TestEnv::new("files-source");
+    let marker = fake_xdg_open(&env);
+
+    let out = env.run(&["execute", "--source", "files", "--item", "/tmp/a file"]);
+    assert_success(&out);
+    assert_eq!(wait_for(&marker), "/tmp/a file");
+}
