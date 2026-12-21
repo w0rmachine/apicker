@@ -657,3 +657,28 @@ fn terminal_apps_are_started_in_a_terminal() {
     ]));
     assert_eq!(wait_for(&marker), "top -d 1\n");
 }
+
+#[test]
+fn desktop_entries_start_in_their_working_directory() {
+    let env = TestEnv::new("working-dir");
+    let app = env.executable("app", "#!/bin/sh\npwd -P > out.tmp; mv out.tmp out\n");
+    let dir = env.home.join("game");
+    fs::create_dir_all(&dir).unwrap();
+    env.desktop(
+        &env.data_home,
+        "game.desktop",
+        &format!(
+            "[Desktop Entry]\nType=Application\nName=Game\nExec={}\nPath={}\n",
+            app.display(),
+            dir.display()
+        ),
+    );
+
+    let item = env.data_home.join("applications/game.desktop");
+    assert_success(&env.run(&["execute", "--item", item.to_str().unwrap()]));
+    let expected = dir.canonicalize().unwrap();
+    assert_eq!(
+        wait_for(&dir.join("out")).trim(),
+        expected.to_str().unwrap()
+    );
+}

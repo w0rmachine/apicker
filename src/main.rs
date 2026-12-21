@@ -369,6 +369,10 @@ fn launch_desktop_entry(desktop_path: &str) -> Result<(), String> {
     let (program, args) = argv.split_first().expect("argv is non-empty");
     let mut command = std::process::Command::new(program);
     command.args(args);
+    // A stale directory should not keep the application from starting.
+    if let Some(dir) = entry.working_dir.filter(|dir| Path::new(dir).is_dir()) {
+        command.current_dir(dir);
+    }
     spawn_detached(&mut command)
         .map(drop)
         .map_err(|e| format!("Failed to launch '{program}': {e}"))

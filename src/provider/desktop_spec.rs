@@ -26,6 +26,8 @@ pub struct DesktopEntry {
     pub no_display: bool,
     /// `Terminal=true`: the program must run inside a terminal emulator.
     pub terminal: bool,
+    /// `Path=` value: the working directory to start the program in.
+    pub working_dir: Option<String>,
     /// Raw `TryExec=` value, if present.
     pub try_exec: Option<String>,
     /// `OnlyShowIn=` split on `;`, empty when the key is absent.
@@ -266,6 +268,7 @@ pub fn parse_desktop_entry(content: &str) -> DesktopEntry {
             "Hidden" => entry.hidden = parse_bool(value),
             "NoDisplay" => entry.no_display = parse_bool(value),
             "Terminal" => entry.terminal = parse_bool(value),
+            "Path" if !value.is_empty() => entry.working_dir = Some(unescape_string(value)),
             "TryExec" => entry.try_exec = Some(unescape_string(value)),
             "OnlyShowIn" => entry.only_show_in = split_semicolon(value),
             "NotShowIn" => entry.not_show_in = split_semicolon(value),
