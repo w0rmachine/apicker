@@ -207,13 +207,12 @@ fn scan_entries(root_dir: &Path, ignore_dirs: &[String], include_hidden: bool) -
             if !include_hidden && file_name.starts_with('.') {
                 return false;
             }
-            if ignore_dirs
-                .iter()
-                .any(|ignore| ignore == file_name.as_ref())
-            {
-                return false;
-            }
-            true
+            // Links count too, since they usually stand in for a directory.
+            // Regular files that share a name (a `build` script) are kept.
+            e.file_type().is_file()
+                || !ignore_dirs
+                    .iter()
+                    .any(|ignore| ignore == file_name.as_ref())
         })
         .filter_map(|entry| entry.ok())
         .map(|entry| CacheEntry {
@@ -491,6 +490,22 @@ mod tests {
             !names.iter().any(|name| name == ".cache"),
             "ignore_dirs must win even with include_hidden: {:?}",
             names
+        );
+    }
+
+    #[test]
+    fn ignore_dirs_do_not_hide_regular_files() {
+        let dir = fixture_dir();
+        fs::create_dir_all(dir.join("sub/build")).expect("create dir");
+        fs::write(dir.join("build"), "").expect("write");
+
+        let entries = scan_entries(&dir, &["build".to_string()], false);
+        assert_eq!(
+            file_names(&entries)
+                .iter()
+                .filter(|n| *n == "build")
+                .count(),
+            1
         );
     }
 
