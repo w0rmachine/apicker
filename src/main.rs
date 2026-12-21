@@ -668,7 +668,7 @@ fn main() {
             let include_hidden = hidden || config.include_hidden;
             println!("Scanning directory {:?} to rebuild cache...", root_dir);
             match rebuild_cache(&root_dir, &final_ignores, include_hidden) {
-                Ok(paths) => println!("Cache rebuilt successfully with {} items.", paths.len()),
+                Ok(count) => println!("Cache rebuilt successfully with {count} items."),
                 Err(e) => {
                     eprintln!("Failed to rebuild cache: {}", e);
                     std::process::exit(1);

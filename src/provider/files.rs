@@ -5,7 +5,7 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -127,28 +127,37 @@ fn get_cache_meta_file() -> PathBuf {
     get_cache_dir().join("paths.json")
 }
 
+/// Scan `root_dir`, store the result and return the number of entries.
 pub fn rebuild_cache(
     root_dir: &Path,
     ignore_dirs: &[String],
     include_hidden: bool,
-) -> io::Result<Vec<String>> {
+) -> io::Result<usize> {
     let entries = scan_entries(root_dir, ignore_dirs, include_hidden)?;
+    store_cache(&entries, root_dir, ignore_dirs, include_hidden)?;
+    Ok(entries.len())
+}
 
+fn store_cache(
+    entries: &[CacheEntry],
+    root_dir: &Path,
+    ignore_dirs: &[String],
+    include_hidden: bool,
+) -> io::Result<()> {
     let cache_dir = get_cache_dir();
     fs::create_dir_all(&cache_dir)?;
     let cache_file_path = get_cache_file();
     let cache_file_tmp = temporary_path_for(&cache_file_path);
-    let mut file = File::create(&cache_file_tmp)?;
+    let mut file = BufWriter::new(File::create(&cache_file_tmp)?);
 
-    for entry in &entries {
+    for entry in entries {
         let type_flag = if entry.is_dir { 'D' } else { 'F' };
         writeln!(file, "{}\t{}", entry.path, type_flag)?;
     }
     file.flush()?;
     fs::rename(cache_file_tmp, cache_file_path)?;
 
-    write_cache_metadata(root_dir, ignore_dirs, include_hidden)?;
-    Ok(entries.into_iter().map(|entry| entry.path).collect())
+    write_cache_metadata(root_dir, ignore_dirs, include_hidden)
 }
 
 fn load_entries(
@@ -175,20 +184,16 @@ fn load_cache(
     include_hidden: bool,
     cache_ttl_seconds: Option<u64>,
 ) -> io::Result<Vec<CacheEntry>> {
-    let cache_file_path = get_cache_file();
-
-    if should_rebuild_cache(root_dir, ignore_dirs, include_hidden, cache_ttl_seconds) {
-        rebuild_cache(root_dir, ignore_dirs, include_hidden)?;
-    }
-
-    match load_cache_from_file(&cache_file_path) {
-        Ok(entries) => Ok(entries),
-        Err(err) => {
-            eprintln!("Cache read failed, rebuilding: {}", err);
-            rebuild_cache(root_dir, ignore_dirs, include_hidden)?;
-            load_cache_from_file(&cache_file_path)
+    if !should_rebuild_cache(root_dir, ignore_dirs, include_hidden, cache_ttl_seconds) {
+        match load_cache_from_file(&get_cache_file()) {
+            Ok(entries) => return Ok(entries),
+            Err(err) => eprintln!("Cache read failed, rebuilding: {}", err),
         }
     }
+
+    let entries = scan_entries(root_dir, ignore_dirs, include_hidden)?;
+    store_cache(&entries, root_dir, ignore_dirs, include_hidden)?;
+    Ok(entries)
 }
 
 /// Collect the entries under `root_dir` into a flat index.
