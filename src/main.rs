@@ -326,36 +326,57 @@ fn action_script(template: &str) -> String {
 /// vector according to the Desktop Entry specification. The argv is spawned
 /// directly — never through `sh -c` — so `Exec` values cannot inject shell
 /// commands and field codes are handled per spec rather than by string hacks.
-fn launch_desktop_entry(desktop_path: &str) {
+fn launch_desktop_entry(desktop_path: &str) -> Result<(), String> {
     // ponytail: re-reads the entry at launch time; cache if launch latency ever matters.
-    let path = PathBuf::from(desktop_path);
-    let content = match fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(e) => {
-            eprintln!("Failed to read desktop entry '{}': {}", desktop_path, e);
-            return;
-        }
-    };
+    let path = Path::new(desktop_path);
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read desktop entry '{desktop_path}': {e}"))?;
 
     let entry = desktop_spec::parse_desktop_entry(&content);
-    let Some(argv) = desktop_spec::exec_to_argv(
+    let argv = desktop_spec::exec_to_argv(
         entry.exec.as_deref().unwrap_or_default(),
         &entry,
-        Some(path.as_path()),
-    ) else {
-        eprintln!(
-            "Desktop entry '{}' has no runnable Exec command.",
-            desktop_path
-        );
-        return;
-    };
+        Some(path),
+    )
+    .ok_or_else(|| format!("Desktop entry '{desktop_path}' has no runnable Exec command."))?;
 
     let (program, args) = argv.split_first().expect("argv is non-empty");
     let mut command = std::process::Command::new(program);
     command.args(args);
-    match spawn_detached(&mut command) {
-        Ok(_) => {}
-        Err(e) => eprintln!("Failed to launch '{}': {}", program, e),
+    spawn_detached(&mut command)
+        .map(drop)
+        .map_err(|e| format!("Failed to launch '{program}': {e}"))
+}
+
+/// Run the action for a picked item: launch it, run its source's action, or
+/// open it with `xdg-open`.
+fn execute_item(config: &Config, source: Option<&str>, item: &str) -> Result<(), String> {
+    match source {
+        Some("desktop") => launch_desktop_entry(item),
+        Some(name) => {
+            let source = config
+                .sources
+                .iter()
+                .find(|s| s.name == name)
+                .ok_or_else(|| format!("Source '{name}' not found in config."))?;
+            // "apicker" becomes $0 so the child opens $1, the item.
+            let mut command = std::process::Command::new("sh");
+            command
+                .arg("-c")
+                .arg(action_script(&source.action))
+                .arg("apicker")
+                .arg(item);
+            spawn_detached(&mut command)
+                .map(drop)
+                .map_err(|e| format!("Failed to spawn action process: {e}"))
+        }
+        None => {
+            let mut command = std::process::Command::new("xdg-open");
+            command.arg(item);
+            spawn_detached(&mut command)
+                .map(drop)
+                .map_err(|e| format!("Failed to run xdg-open for '{item}': {e}"))
+        }
     }
 }
 
@@ -563,36 +584,14 @@ fn main() {
             }
             .unwrap_or_else(|| item.clone());
 
+            if let Err(e) = execute_item(&config, source.as_deref(), &item) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+
             let mut mru = MruCache::load();
             mru.increment(&mru_key);
             mru.save();
-
-            if source.as_deref() == Some("desktop") {
-                launch_desktop_entry(&item);
-            } else if let Some(src_name) = source {
-                if let Some(src_config) = config.sources.iter().find(|s| s.name == src_name) {
-                    // "apicker" becomes $0 so the child opens $1, the item.
-                    let mut command = std::process::Command::new("sh");
-                    command
-                        .arg("-c")
-                        .arg(action_script(&src_config.action))
-                        .arg("apicker")
-                        .arg(&item);
-                    match spawn_detached(&mut command) {
-                        Ok(_) => {}
-                        Err(e) => eprintln!("Failed to spawn action process: {}", e),
-                    }
-                } else {
-                    eprintln!("Source '{}' not found in config.", src_name);
-                }
-            } else {
-                let mut command = std::process::Command::new("xdg-open");
-                command.arg(&item);
-                match spawn_detached(&mut command) {
-                    Ok(_) => {}
-                    Err(e) => eprintln!("Failed to run xdg-open for '{}': {}", item, e),
-                }
-            }
         }
         Commands::RebuildCache {
             root,
@@ -607,7 +606,10 @@ fn main() {
             println!("Scanning directory {:?} to rebuild cache...", root_dir);
             match rebuild_cache(&root_dir, &final_ignores, include_hidden) {
                 Ok(paths) => println!("Cache rebuilt successfully with {} items.", paths.len()),
-                Err(e) => eprintln!("Failed to rebuild cache: {}", e),
+                Err(e) => {
+                    eprintln!("Failed to rebuild cache: {}", e);
+                    std::process::exit(1);
+                }
             }
         }
         Commands::ListScripts => match serde_json::to_string(&config.sources) {

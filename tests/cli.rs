@@ -544,3 +544,24 @@ fn desktop_items_launch_without_a_source() {
     assert!(marker.exists(), "launcher was not started");
     assert!(!opened.exists(), "launcher was passed to xdg-open");
 }
+
+#[test]
+fn failed_execute_exits_nonzero_and_is_not_counted_as_a_use() {
+    let env = TestEnv::new("execute-failure");
+    let missing = env.data_home.join("applications/missing.desktop");
+    for args in [
+        ["execute", "--source", "no-such-source", "--item", "x"],
+        [
+            "execute",
+            "--source",
+            "desktop",
+            "--item",
+            missing.to_str().unwrap(),
+        ],
+    ] {
+        let out = env.run(&args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(!out.stderr.is_empty(), "{args:?}");
+    }
+    assert!(!env.mru_file().exists());
+}
