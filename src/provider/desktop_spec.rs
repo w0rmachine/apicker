@@ -34,7 +34,8 @@ pub struct DesktopEntry {
     pub name: String,
     /// Raw `Icon=` value.
     pub icon: String,
-    /// Raw `Exec=` value (field codes not yet expanded).
+    /// `Exec=` value with string escapes undone (quoting and field codes are
+    /// left to [`exec_to_argv`]).
     pub exec: Option<String>,
     /// Every `Key=Value` pair seen in `[Desktop Entry]` (last wins), used for
     /// localized lookups and diagnostics.
@@ -233,7 +234,8 @@ pub fn parse_desktop_entry(content: &str) -> DesktopEntry {
             }
             "Exec" => {
                 if entry.exec.is_none() {
-                    entry.exec = Some(value.to_string());
+                    // String escapes are undone first, `Exec` quoting after.
+                    entry.exec = Some(unescape_string(value));
                 }
             }
             _ => {
@@ -590,6 +592,17 @@ mod tests {
         assert_eq!(
             exec_to_argv(r#"cmd "a \"b\" c""#, &entry, None).unwrap(),
             vec!["cmd", "a \"b\" c"]
+        );
+    }
+
+    #[test]
+    fn exec_undoes_string_escapes_before_quoting() {
+        let entry = entry_with(
+            "[Desktop Entry]\nType=Application\nName=X\nExec=sh -c \"echo \\\\$HOME \\\\\\\\ \\\"q\\\"\"\n",
+        );
+        assert_eq!(
+            exec_to_argv(entry.exec.as_deref().unwrap(), &entry, None).unwrap(),
+            vec!["sh", "-c", "echo $HOME \\ \"q\""]
         );
     }
 
