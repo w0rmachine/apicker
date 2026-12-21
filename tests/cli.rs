@@ -789,3 +789,15 @@ fn leftovers_of_killed_rebuilds_are_removed() {
         "may belong to a rebuild that is still running"
     );
 }
+
+#[test]
+fn file_names_with_control_characters_survive_the_cache() {
+    let env = TestEnv::new("newline");
+    let path = env.home.join("note\nwith\tD");
+    env.write(path.clone(), b"");
+    env.search(&["--source", "files", "--query", "note"]);
+
+    let json = env.search(&["--source", "files", "--query", "note"]);
+    assert_eq!(json.as_array().unwrap().len(), 1, "{json}");
+    assert_eq!(json[0]["path"], path.to_str().unwrap());
+}

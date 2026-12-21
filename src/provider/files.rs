@@ -6,7 +6,7 @@ use fuzzy_matcher::FuzzyMatcher;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,7 +16,7 @@ use rayon::prelude::*;
 
 use crate::MRU_BOOST_FACTOR;
 
-const CACHE_FORMAT_VERSION: u32 = 3;
+const CACHE_FORMAT_VERSION: u32 = 4;
 const DEFAULT_CACHE_TTL_SECONDS: u64 = 60 * 60;
 
 pub struct FilesProvider<'a> {
@@ -160,7 +160,7 @@ fn store_cache(entries: &[CacheEntry], scope: &Scope) -> io::Result<()> {
     replace_file(&scope.cache_file("txt"), |file| {
         for entry in entries {
             let type_flag = if entry.is_dir { 'D' } else { 'F' };
-            writeln!(file, "{}\t{}", entry.path, type_flag)?;
+            write!(file, "{type_flag}{}\0", entry.path)?;
         }
         Ok(())
     })?;
@@ -267,25 +267,19 @@ fn default_cache_root() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// Read the records written by [`store_cache`]: a type flag and a path, ended
+/// by NUL, the one byte that cannot occur in a path.
 fn load_cache_from_file(path: &Path) -> io::Result<Vec<CacheEntry>> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-    let mut entries = Vec::new();
-    for line in reader.lines().map_while(Result::ok) {
-        if let Some((path_str, flag)) = line.rsplit_once('\t') {
-            entries.push(CacheEntry {
-                path: path_str.to_string(),
+    Ok(fs::read_to_string(path)?
+        .split_terminator('\0')
+        .filter_map(|record| {
+            let (flag, path) = record.split_at_checked(1)?;
+            Some(CacheEntry {
+                path: path.to_string(),
                 is_dir: flag == "D",
-            });
-        } else {
-            // Backwards compatibility: old cache format without type flag
-            entries.push(CacheEntry {
-                path: line,
-                is_dir: false,
-            });
-        }
-    }
-    Ok(entries)
+            })
+        })
+        .collect())
 }
 
 fn should_rebuild_cache(scope: &Scope, cache_ttl_seconds: Option<u64>) -> bool {
