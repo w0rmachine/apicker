@@ -88,8 +88,8 @@ programs.apicker = {
           echo "Reboot"
           echo "Logout"
         '';
-        # `{item}` is substituted as a single-quoted shell literal. Use it bare;
-        # wrapping it in quotes makes those quotes part of the value.
+        # `{item}` stands for the picked text as a single shell argument,
+        # with or without quotes around it.
         action = ''
           case {item} in
             Shutdown) systemctl poweroff ;;
