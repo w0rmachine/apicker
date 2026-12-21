@@ -690,3 +690,17 @@ fn default_ignores_do_not_hide_a_dev_directory() {
     let json = env.search(&["--source", "files", "--query", "project"]);
     assert_eq!(json.as_array().unwrap().len(), 1, "{json}");
 }
+
+#[test]
+fn a_missing_root_does_not_wipe_the_cache() {
+    let env = TestEnv::new("missing-root");
+    let scan = env.root.join("scan");
+    env.write(scan.join("note.txt"), b"");
+    assert_success(&env.rebuild(&scan));
+    let cache = fs::read(env.cache_file()).unwrap();
+
+    let out = env.rebuild(&env.root.join("typo"));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Failed to rebuild cache"));
+    assert_eq!(fs::read(env.cache_file()).unwrap(), cache);
+}

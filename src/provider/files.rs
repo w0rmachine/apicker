@@ -105,7 +105,7 @@ impl<'a> Provider for FilesProvider<'a> {
                     .collect()
             }
             Err(e) => {
-                eprintln!("Failed to load cache: {}", e);
+                eprintln!("Failed to list files: {}", e);
                 Vec::new()
             }
         }
@@ -132,13 +132,14 @@ pub fn rebuild_cache(
     ignore_dirs: &[String],
     include_hidden: bool,
 ) -> io::Result<Vec<String>> {
+    let entries = scan_entries(root_dir, ignore_dirs, include_hidden)?;
+
     let cache_dir = get_cache_dir();
     fs::create_dir_all(&cache_dir)?;
     let cache_file_path = get_cache_file();
     let cache_file_tmp = temporary_path_for(&cache_file_path);
     let mut file = File::create(&cache_file_tmp)?;
 
-    let entries = scan_entries(root_dir, ignore_dirs, include_hidden);
     for entry in &entries {
         let type_flag = if entry.is_dir { 'D' } else { 'F' };
         writeln!(file, "{}\t{}", entry.path, type_flag)?;
@@ -162,7 +163,7 @@ fn load_entries(
         .unwrap_or_else(default_cache_root);
 
     if !use_cache {
-        return Ok(scan_entries(&root_dir, ignore_dirs, include_hidden));
+        return scan_entries(&root_dir, ignore_dirs, include_hidden);
     }
 
     load_cache(&root_dir, ignore_dirs, include_hidden, cache_ttl_seconds)
@@ -195,8 +196,19 @@ fn load_cache(
 /// `ignore_dirs` is always honored; dotfiles are skipped unless
 /// `include_hidden` is set. The root itself is never filtered, so an explicit
 /// hidden root such as `~/.config` is still indexed.
-fn scan_entries(root_dir: &Path, ignore_dirs: &[String], include_hidden: bool) -> Vec<CacheEntry> {
-    WalkDir::new(root_dir)
+///
+/// Unreadable directories further down are skipped, but an unreadable root is
+/// an error rather than an empty index.
+fn scan_entries(
+    root_dir: &Path,
+    ignore_dirs: &[String],
+    include_hidden: bool,
+) -> io::Result<Vec<CacheEntry>> {
+    if fs::metadata(root_dir)?.is_dir() {
+        fs::read_dir(root_dir)?;
+    }
+
+    Ok(WalkDir::new(root_dir)
         .into_iter()
         .filter_entry(|e| {
             // The root itself is always scanned, so an explicit hidden root works.
@@ -219,7 +231,7 @@ fn scan_entries(root_dir: &Path, ignore_dirs: &[String], include_hidden: bool) -
             path: entry.path().to_string_lossy().into_owned(),
             is_dir: entry.file_type().is_dir(),
         })
-        .collect()
+        .collect())
 }
 
 /// An ignore entry is a directory name, or an absolute path for one place.
@@ -474,12 +486,12 @@ mod tests {
         fs::write(dir.join(".hidden.txt"), "").expect("write dotfile");
         fs::create_dir_all(dir.join(".hidden_dir")).expect("create dir");
 
-        let default_names = file_names(&scan_entries(&dir, &[], false));
+        let default_names = file_names(&scan_entries(&dir, &[], false).unwrap());
         assert!(default_names.contains(&"visible.txt".to_string()));
         assert!(!default_names.contains(&".hidden.txt".to_string()));
         assert!(!default_names.contains(&".hidden_dir".to_string()));
 
-        let hidden_names = file_names(&scan_entries(&dir, &[], true));
+        let hidden_names = file_names(&scan_entries(&dir, &[], true).unwrap());
         assert!(hidden_names.contains(&"visible.txt".to_string()));
         assert!(hidden_names.contains(&".hidden.txt".to_string()));
         assert!(hidden_names.contains(&".hidden_dir".to_string()));
@@ -493,7 +505,7 @@ mod tests {
         fs::write(root.join("app/conf.ini"), "").expect("write file");
         fs::write(root.join(".secret"), "").expect("write dotfile");
 
-        let names = file_names(&scan_entries(&root, &[], false));
+        let names = file_names(&scan_entries(&root, &[], false).unwrap());
         assert!(names.contains(&"conf.ini".to_string()), "{names:?}");
         assert!(!names.contains(&".secret".to_string()), "{names:?}");
     }
@@ -504,7 +516,7 @@ mod tests {
         fs::create_dir_all(dir.join(".cache")).expect("create dir");
         fs::write(dir.join(".cache").join("junk"), "").expect("write");
 
-        let names = file_names(&scan_entries(&dir, &[".cache".to_string()], true));
+        let names = file_names(&scan_entries(&dir, &[".cache".to_string()], true).unwrap());
         assert!(
             !names.iter().any(|name| name == ".cache"),
             "ignore_dirs must win even with include_hidden: {:?}",
@@ -518,7 +530,7 @@ mod tests {
         fs::create_dir_all(dir.join("sub/build")).expect("create dir");
         fs::write(dir.join("build"), "").expect("write");
 
-        let entries = scan_entries(&dir, &["build".to_string()], false);
+        let entries = scan_entries(&dir, &["build".to_string()], false).unwrap();
         assert_eq!(
             file_names(&entries)
                 .iter()
@@ -536,6 +548,7 @@ mod tests {
 
         let ignore = dir.join("dev").to_string_lossy().into_owned();
         let paths: Vec<String> = scan_entries(&dir, &[ignore], false)
+            .unwrap()
             .into_iter()
             .map(|entry| entry.path)
             .collect();
